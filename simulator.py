@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import warnings
+from math import sqrt
 from typing import Sequence
 
 import numpy as np
@@ -19,10 +21,12 @@ from .evaluation import (
     sample_bitstrings_stream,
 )
 from .gates import circuit_num_qubits, count_gate_ops
-from .model import QuantumLLM
+from .model import QuantumLLM, register_states
 from .qasm import _LazyInstructions, circuit_from_qasm
-from .tensor_register import NeuralAmplitudeRegister, _wire_order
+from .tensor_register import NeuralAmplitudeRegister, TensorBudgetExceeded, _wire_order
+from .tetrahedron import TetrahedralMap
 from .tokenizer import CircuitTokenizer
+from .triple_register import TripleRegister
 from .utils import default_device
 
 
@@ -45,6 +49,21 @@ class LLMQuantumSimulator:
         self._cache_circuit = None
         self._cache_key: tuple | None = None
         self._cache_state = None
+        self._amplitude_cache = None
+
+    def _state_key(self, circuit, n, simplify=True, window=None):
+        instructions = getattr(circuit, "instructions", ())
+        # QASM instructions expand lazily. Never expand them to check the cache.
+        if isinstance(instructions, _LazyInstructions):
+            revision = instructions, len(instructions)
+        else:
+            revision = tuple((op.kind, op.name, op.qubits, op.params) for op in instructions)
+        versions = tuple((id(p), p._version) for p in self.model.parameters() if not p.is_inference())
+        return (revision, versions, int(n), bool(simplify), window,
+                os.environ.get("SMQ_GATE_CHUNK", "16384"),
+                os.environ.get("SMQ_MAX_SCAN_ELEMS", str(1 << 23)),
+                os.environ.get("SMQ_TENSOR_MB", "5120"),
+                os.environ.get("SMQ_PHASE_MAX_LEAKAGE", "1e-4"))
 
     def _get_state(
         self,
@@ -56,12 +75,7 @@ class LLMQuantumSimulator:
         progress_cb=None,
         gate_cb=None,
     ):
-        n_ins = len(getattr(circuit, "instructions", ()))
-        key = (n_ins, int(n), bool(simplify), window,
-               os.environ.get("SMQ_GATE_CHUNK", "16384"),
-               os.environ.get("SMQ_MAX_SCAN_ELEMS", str(1 << 23)),
-               os.environ.get("SMQ_TENSOR_MB", "5120"),
-               os.environ.get("SMQ_PHASE_MAX_LEAKAGE", "1e-4"))
+        key = self._state_key(circuit, n, simplify, window)
         if (
             self._cache_circuit is circuit
             and self._cache_key == key
@@ -155,33 +169,8 @@ class LLMQuantumSimulator:
         )
         return {bstr: complex(a) for bstr, a in zip(bitstrings, amps.tolist())}
 
-    @torch.no_grad()
-    def neural_amplitudes_for_bitstrings(
-        self, circuit, bitstrings: Sequence[str], n_qubits: int | None = None, *,
-        max_bond: int | None = 32, pair_wires: bool = True, return_info: bool = False,
-    ):
-        """Read complex amplitudes from the model's predicted gate matrices.
-
-        Every width uses the same matrix-product calculation. The state is
-        normalized across all outcomes, independently of the requested words.
-        max_bond limits the rank between sites. Interior sites can hold two
-        wires, leaving their internal cut unsplit. Set pair_wires=False
-        for a limit between individual wires. None retains all numerical
-        directions subject to the workspace. return_info reports the number
-        of paired sites and projections.
-        """
-        info = {"max_bond": max_bond, "truncations": 0, "paired_sites": 0}
-        if not bitstrings:
-            return ({}, info) if return_info else {}
-        n = int(n_qubits) if n_qubits is not None else circuit_num_qubits(circuit)
-        if any(len(word) != n or set(word) - {"0", "1"} for word in bitstrings):
-            raise ValueError(f"Expected exactly {n} binary digits per bitstring")
-        _, ids, wires, angles = self.tok.tokenize_circuit(circuit, n)
-        pairs = [(int(a), int(b)) for a, b in wires if b >= 0 and a != b]
-        # This register only stores the neural gate product for readout.
-        # Sampling remains independent and uses the original Triple state.
-        reg = NeuralAmplitudeRegister(_wire_order(n, pairs), max_bond=max_bond, pair_wires=pair_wires)
-        info["paired_sites"] = n - len(reg.groups)
+    def _predict_operators(self, reg, ids, wires, angles):
+        """Only the learned gate matrices are needed for amplitude queries."""
         chunk = max(1, int(os.environ.get("SMQ_GATE_CHUNK", "16384")))
         for start in range(0, len(ids), chunk):
             end = min(start + chunk, len(ids))
@@ -189,16 +178,118 @@ class LLMQuantumSimulator:
             params = torch.as_tensor(angles[start:end], device=self.device)[None]
             _, u1, u2 = self.model.synthesize_gates(gates, params)
             reg.apply(torch.from_numpy(wires[start:end])[None], u1, u2, last=end == len(ids))
+
+    def _amplitude_registers(self, circuit, n, state, max_bond, pair_wires):
+        """Use Studio's register, a cached map, or just the gate synthesizer."""
+        stream = tokens = cache_key = None
+        if state is None and max_bond is not None and not self.model.training:
+            key = self._state_key(circuit, n)
+            cache_key = key, max_bond, pair_wires
+            cached = self._amplitude_cache
+            if cached is not None and cached[0] is circuit and cached[1] == cache_key:
+                return [(slice(None), cached[2])]
+            self._amplitude_cache = cached = None
+            if self._cache_circuit is circuit and self._cache_key == key:
+                state = self._cache_state
+            else:
+                tokens = self.tok.tokenize_circuit(circuit, n)[1:]
+                direct = TripleRegister(range(n), "cpu")
+                try:
+                    self._predict_operators(direct, *tokens)
+                    direct.finish(direct_only=True)
+                except TensorBudgetExceeded:
+                    # The streaming estimator need not retain all gate matrices.
+                    del direct
+                else:
+                    if direct.geometry is not None:
+                        self._amplitude_cache = circuit, cache_key, direct
+                        return [(slice(None), direct)]
+                    stream = direct.predicted_stream
+
+        if state is not None:
+            parts = [(w, local[1]) for w, local in register_states(state)]
+            if all(isinstance(reg.geometry, TetrahedralMap) and
+                   (max_bond is not None or not getattr(reg.geometry, "leakage_bound", 0.))
+                   for _, reg in parts):
+                return parts
+            if len(parts) == 1:
+                stream = parts[0][1].predicted_stream
+
+        # A general interfering field may not have a direct complex map.
+        # Keep the estimator's wire order and reuse the original predictions.
+        if stream is not None:
+            pairs = [(a, b) for a, b, _ in stream.gates(len(stream.wiring)) if b >= 0]
+        else:
+            if tokens is None:
+                tokens = self.tok.tokenize_circuit(circuit, n)[1:]
+            pairs = [(int(a), int(b)) for a, b in tokens[1] if b >= 0 and a != b]
+        reg = NeuralAmplitudeRegister(_wire_order(n, pairs), max_bond=max_bond, pair_wires=pair_wires)
+        if stream is not None:
+            reg.apply_stream(stream)
+        else:
+            self._predict_operators(reg, *tokens)
         reg.finish()
-        info["truncations"] = reg.truncations
+        if cache_key is not None:
+            self._amplitude_cache = circuit, cache_key, reg
+        return [(slice(None), reg)]
+
+    @torch.no_grad()
+    def neural_amplitudes_for_bitstrings(
+        self, circuit, bitstrings: Sequence[str], n_qubits: int | None = None, *,
+        max_bond: int | None = 32, pair_wires: bool = True, return_info: bool = False,
+        _state=None,
+    ):
+        """Read complex amplitudes from the model's predicted gate matrices.
+
+        Reuse a compact Triple map of the learned gates when available.
+        A symbolic phase reduction reports its estimated error separately.
+        Otherwise the matrix product is normalized over all outcomes.
+        max_bond limits the rank between sites. Interior sites can hold two
+        wires, leaving their internal cut unsplit. Set pair_wires=False
+        for a limit between individual wires. None retains all numerical
+        directions subject to the workspace. return_info identifies the
+        method and reports any phase error bound or bond truncations.
+        """
+        info = {"max_bond": max_bond, "truncations": 0, "paired_sites": 0, "method": "mps"}
+        if not bitstrings:
+            return ({}, info) if return_info else {}
+        n = int(n_qubits) if n_qubits is not None else circuit_num_qubits(circuit)
+        if any(len(word) != n or set(word) - {"0", "1"} for word in bitstrings):
+            raise ValueError(f"Expected exactly {n} binary digits per bitstring")
+        if max_bond is not None and max_bond < 1:
+            raise ValueError("max_bond must be positive or None")
+
+        parts = self._amplitude_registers(circuit, n, _state, max_bond, pair_wires)
+        if isinstance(parts[0][1], TripleRegister):
+            chunk = min(512, max(1, (1 << 14) // n))
+            losses = [getattr(reg.geometry, "leakage_bound", 0.) for _, reg in parts]
+            info.update(method="triple", leakage_bound=min(1., sum(losses)))
+            if any(losses):
+                # A norm perturbation sqrt(p) before normalization bounds
+                # the angle by asin(sqrt(p)). Convert it to a chord length.
+                error = sum(sqrt(2 * p / (1 + sqrt(1 - p))) for p in losses)
+                info["amplitude_error_bound"] = min(2., error)
+                if not return_info:
+                    warnings.warn("Triple used ideal phase cancellation. Estimated absolute "
+                                  f"amplitude error bound {info['amplitude_error_bound']:.3g}.",
+                                  RuntimeWarning, stacklevel=2)
+        else:
+            reg = parts[0][1]
+            chunk = min(512, reg.readout_batch)
+            info.update(truncations=reg.truncations, paired_sites=n - len(reg.groups))
 
         result = {}
-        chunk = min(512, reg.readout_batch)
+        parts = [(w.cpu() if torch.is_tensor(w) else w, reg) for w, reg in parts]
+        first_wires, first = parts[0]
         for start in range(0, len(bitstrings), chunk):
             words = bitstrings[start:start + chunk]
             digits = np.frombuffer("".join(words).encode("ascii"), dtype=np.uint8)
             bits = torch.from_numpy((digits - ord("0")).reshape(-1, n))
-            logmag, phase = reg.log_amplitudes(bits)
+            logmag, phase = first.log_amplitudes(bits[:, first_wires])
+            for wires, reg in parts[1:]:
+                mag, factor = reg.log_amplitudes(bits[:, wires])
+                logmag += mag
+                phase *= factor
             result.update(zip(words, (logmag.exp() * phase).tolist()))
         return (result, info) if return_info else result
 

@@ -4,7 +4,8 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
-    "Enable neural estimates for a separate, slower calculation with up to 32 Schmidt values per bond."
+    "Neural estimates reuse compact maps of the learned gates when available. "
+    "Otherwise they run a separate calculation with up to 32 Schmidt values per bond."
 )
 
 ZH_CN = {
@@ -52,10 +53,13 @@ ZH_CN = {
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     SAMPLING_TIP: (
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
-        "启用神经网络振幅估算将单独执行较慢的计算，每个键最多保留 32 个施密特系数。"
+        "神经网络振幅估算会优先复用已学习量子门的紧凑映射。若无法复用，则单独计算，每个键最多保留 32 个施密特系数。"
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",
+    "Triple direct amplitudes from learned gates": "Triple 直接从已学习的量子门计算振幅",
+    "Triple phase reduction · Estimated absolute amplitude error ≤ {:.3g}":
+        "Triple 相位化简 · 估计振幅绝对误差 ≤ {:.3g}",
     "Exact amplitudes up to 12 qubits. Exact probabilities up to 20. Larger runs skip comparison.":
         "最多可比较 12 个量子比特的精确振幅和 20 个量子比特的精确概率。超过范围时跳过比较。",
     "Circuit preview": "电路预览",

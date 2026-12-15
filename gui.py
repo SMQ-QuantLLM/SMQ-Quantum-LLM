@@ -478,14 +478,23 @@ class _StudioJobs:
                     if use_estimator:
                         self.q.put(("status", "Estimating complex amplitudes with the neural network …"))
                         try:
-                            amp_map, info = sim.neural_amplitudes_for_bitstrings(qc, words, n, return_info=True)
+                            amp_map, info = sim.neural_amplitudes_for_bitstrings(
+                                qc, words, n, return_info=True, _state=state,
+                            )
                         except (TensorBudgetExceeded, FloatingPointError, torch.linalg.LinAlgError) as exc:
                             amp_map = None
                             notes[:0] = ["Neural estimates unavailable", str(exc)]
                         else:
                             res["neural_info"] = info
-                            detail = (Message("{:,} bond truncations at rank {}", info["truncations"], info["max_bond"])
-                                      if info["truncations"] else "No bond truncation")
+                            if "amplitude_error_bound" in info:
+                                detail = Message("Triple phase reduction · Estimated absolute amplitude error ≤ {:.3g}",
+                                                 info["amplitude_error_bound"])
+                            elif info["method"] == "triple":
+                                detail = "Triple direct amplitudes from learned gates"
+                            elif info["truncations"]:
+                                detail = Message("{:,} bond truncations at rank {}", info["truncations"], info["max_bond"])
+                            else:
+                                detail = "No bond truncation"
                             notes[:0] = ["Neural amplitude estimates", detail]
                             if info["paired_sites"]:
                                 notes.insert(2, Message("Two-wire sites {}", info["paired_sites"]))

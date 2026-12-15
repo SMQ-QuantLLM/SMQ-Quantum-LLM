@@ -102,6 +102,8 @@ def _layers(n, ops):
 class _Signs:
     """A sign is an XOR of atoms. Bit zero holds the constant term."""
 
+    one = 1
+
     def __init__(self, width):
         self.first = width + 1
         self.products = {}
@@ -140,6 +142,24 @@ class _Phase:
                 self.terms.symmetric_difference_update((key,))
 
 
+class _Basis:
+    """Evaluate the zero input and each unit vector in separate bits."""
+
+    def __init__(self, width):
+        self.one = (1 << (width + 1)) - 1
+        self.phases = 0
+
+    @staticmethod
+    def multiply(a, b):
+        return a & b
+
+    def add(self, words):
+        value = self.one
+        for x in words:
+            value &= x
+        self.phases ^= value
+
+
 class _Oracle:
     """Represent (-1)^(linear . A(data) + C(data)) with restored data wires."""
 
@@ -163,7 +183,7 @@ class _Oracle:
             if name == "CX":
                 w[qs[1]] ^= w[qs[0]]
             elif name == "X":
-                w[qs[0]] ^= 1
+                w[qs[0]] ^= signs.one
             elif name == "CCX":
                 w[qs[2]] ^= signs.multiply(w[qs[0]], w[qs[1]])
             else:
@@ -172,7 +192,7 @@ class _Oracle:
                 if axis is None:
                     phase.add(controls)
                 else:
-                    value = 1
+                    value = signs.one
                     for x in controls:
                         value = signs.multiply(value, x)
                     coeff[axis] ^= value
@@ -195,15 +215,14 @@ def _solve(n, stages):
     # the remaining linear phase on a basis, then prove it for all y.
     b = g.run(signs, f.run(signs, [0] * k, _Phase()), _Phase())
 
-    def evaluate(u):
-        phase = _Phase()
-        t = g.run(signs, u, phase)
-        f.run(signs, [v ^ bias for v, bias in zip(t, b)], phase)
-        return phase.linear
-
-    constant = evaluate([0] * k)
-    a = [constant ^ evaluate([int(i == j) for j in range(k)]) for i in range(k)]
     variables = [1 << (i + 1) for i in range(k)]
+    basis = _Basis(k)
+    t = g.run(basis, variables, basis)
+    f.run(basis, [v ^ (basis.one if bias else 0) for v, bias in zip(t, b)], basis)
+    constant = basis.phases & 1
+    a = [constant ^ int(bool(basis.phases & x)) for x in variables]
+
+    # The basis determines a candidate only. Check the full symbolic identity.
     phase = _Phase()
     u = f.run(signs, [x ^ bias for x, bias in zip(variables, b)], phase)
     if g.run(signs, u, phase) != variables:

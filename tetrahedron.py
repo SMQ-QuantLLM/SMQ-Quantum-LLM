@@ -70,7 +70,7 @@ class GateStream:
             a, b, idx = self.wiring[i:i + 3]
             yield a, b, self.operators[idx]
 
-    def compile(self, n, budget):
+    def compile(self, n, budget, *, direct_only=False):
         """Compose single-predecessor vertices or retain all interfering transitions."""
         self._indices.clear()
         rules = [_symmetry(op) for op in self.operators]
@@ -111,6 +111,8 @@ class GateStream:
                                 RuntimeWarning, stacklevel=3,
                             )
                         return geometry
+                    if direct_only:
+                        return None
                     return VertexField(n, self.gates(len(self.wiring)), budget)
         geometry = TetrahedralMap(n, source)
         for i in range(0, len(self.wiring), 3):
@@ -118,6 +120,8 @@ class GateStream:
                 a, b, idx = self.wiring[i:i + 3]
                 geometry.apply(a, b, *rules[idx])
         geometry.finish()
+        if direct_only:
+            return geometry
         if geometry.plan is None:
             geometry.parities = geometry._conditional_parities(budget - self.nbytes)
         stream_parities = geometry.plan is None and geometry.parities is None

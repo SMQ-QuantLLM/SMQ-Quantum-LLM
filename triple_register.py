@@ -48,16 +48,19 @@ class TripleRegister(TensorRegister):
                 self.pair_updates += 1
         self._check_workspace(self._stream.nbytes)
 
-    def finish(self):
+    def finish(self, *, direct_only=False):
         if self.geometry is not None:
             return
-        geometry = self._stream.compile(self.n, self.budget)
+        geometry = self._stream.compile(self.n, self.budget, direct_only=direct_only)
+        if geometry is None:
+            # No direct amplitude map. Keep the predicted gates for readout.
+            return
         self._check_workspace(self._stream.nbytes + geometry.nbytes)
         self.storage = geometry.nbytes
         self.geometry = geometry
         # A vertex field folds adjacent local gates into its tensors. Keep
         # the interned primitives for one lazy readout attempt on such fields.
-        if geometry.plan is None and getattr(geometry, "parities", None) is None:
+        if not direct_only and geometry.plan is None and getattr(geometry, "parities", None) is None:
             available = self.budget - self.storage - self._stream.nbytes
             if triple_parity.stream_workspace(self.n, self._stream) <= available:
                 self._readout_stream = self._stream
@@ -65,6 +68,11 @@ class TripleRegister(TensorRegister):
             else:
                 self.parity_info = {"reason": "Global parity masks exceed the workspace"}
         self._stream = None
+
+    @property
+    def predicted_stream(self):
+        """The original neural gates, if retained before or after sampling."""
+        return self._stream or self._amp_stream or self._readout_stream
 
     @property
     def readout_batch(self):

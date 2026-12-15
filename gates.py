@@ -231,6 +231,10 @@ def _is_inverse_gate(prev, cur) -> bool:
     cname, cqs, cps = cur
     if tuple(pqs) != tuple(cqs):
         return False
+    if pname == "_PHASE_BLOCK":
+        # Both CCX and H·CCX·H are self-inverse. Their wires alone
+        # cannot tell them apart, so match the entire protected block.
+        return prev == cur
     if len(pqs) == 1:
         if pname in _SELF_INV_1Q:
             return cname == pname

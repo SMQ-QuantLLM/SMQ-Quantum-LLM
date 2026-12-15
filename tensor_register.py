@@ -187,8 +187,18 @@ class TensorRegister:
             self._hi -= 1
 
     def _schmidt(self, matrix):
-        u, s, vh = torch.linalg.svd(matrix, full_matrices=False)
-        rank = max(1, int((s > s[0] * _SVD_RTOL).sum()))
+        try:
+            u, s, vh = torch.linalg.svd(matrix, full_matrices=False)
+        except torch.linalg.LinAlgError:
+            # Retry only this cut. If A† / scale = V S U†, then A = U (scale S) V†.
+            scale = matrix.abs().amax()
+            if not 0 < scale.item() < float("inf"):
+                raise FloatingPointError("Invalid Schmidt matrix")
+            v, s, uh = torch.linalg.svd(matrix.mH / scale, full_matrices=False)
+            u, s, vh = uh.mH, s * scale, v.mH
+        rank = int((s > s[0] * _SVD_RTOL).sum())
+        if rank == 0:
+            raise FloatingPointError("Zero or non-finite Schmidt spectrum")
         if self.max_bond is not None and rank > self.max_bond:
             rank = self.max_bond
             self.truncations += 1
@@ -264,17 +274,19 @@ class TensorRegister:
         self._pending_diagonals.clear()
 
     def _commuting_gates(self, wires, one, two, last):
+        gates = ((a, b, one[k] if b < 0 or a == b else two[k])
+                 for k, (a, b) in enumerate(wires) if a >= 0)
+        return self._merge_diagonals(gates, last)
+
+    def _merge_diagonals(self, gates, last):
         """Combine diagonal predictions before routing can truncate their product.
 
         Keep the run across synthesis chunks. A non-diagonal matrix ends it,
         even if the off-diagonal entries are very small.
         """
         pending = self._pending_diagonals
-        for k, (a, b) in enumerate(wires):
-            if a < 0:
-                continue
+        for a, b, op in gates:
             single = b < 0 or a == b
-            op = one[k] if single else two[k]
             diag = op.diagonal()
             if not torch.equal(op, diag.diag()):
                 yield from self._flush_diagonals()
@@ -486,7 +498,14 @@ class NeuralAmplitudeRegister(TensorRegister):
         return torch.kron(eye, op.contiguous()) if bit else torch.kron(op.contiguous(), eye)
 
     def apply(self, qubits, u1, u2, *, last):
-        for a, b, op in self._predicted_gates(qubits, u1, u2, last):
+        self._apply_operators(self._predicted_gates(qubits, u1, u2, last))
+
+    def apply_stream(self, stream):
+        """Reuse the same learned matrices when a direct map was unavailable."""
+        self._apply_operators(self._merge_diagonals(stream.gates(len(stream.wiring)), True))
+
+    def _apply_operators(self, gates):
+        for a, b, op in gates:
             i, bit = self.slots[a]
             if b < 0 or a == b:
                 op = self._local(a, op)
