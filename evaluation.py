@@ -484,6 +484,8 @@ def _triple_magnitude_estimates(model, state, words, *, sampler_only=False):
         h, reg = local[:2]
         reader = None if sampler_only else block_plan(model, reg)
         if reader is not None:
+            if len(parts) == 1:
+                chunk = max(chunk, reader.query_batch)
             views.append((wires, h, None, reader))
             continue
         view = reg._moments or reg._parity or reg

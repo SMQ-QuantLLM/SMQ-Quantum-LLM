@@ -289,6 +289,9 @@ class LLMQuantumSimulator:
 
         result = {}
         chunk = min(512, max(1, (1 << 14) // n))
+        # Let grouped readers see related words before splitting the batch.
+        if len(readers) == 1:
+            chunk = max(chunk, getattr(readers[0][1], "query_batch", 0))
         for start in range(0, len(bitstrings), chunk):
             words = bitstrings[start:start + chunk]
             digits = np.frombuffer("".join(words).encode("ascii"), dtype=np.uint8)
