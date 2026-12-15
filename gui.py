@@ -449,7 +449,12 @@ class _StudioJobs:
                         if coherent:
                             rank = max(info["peak_parity_rank"] for info in coherent)
                             notes.append(Message("Coherent parity · Peak parity rank {}", rank))
-                        if len(coherent) < len(parity):
+                        qr = [info for info in parity if "householder_columns" in info]
+                        if qr:
+                            notes.append(Message("Householder QR · {} crossings · Peak columns {}",
+                                                 sum(info["householder_crossings"] for info in qr),
+                                                 max(info["householder_columns"] for info in qr)))
+                        if len(coherent) + len(qr) < len(parity):
                             notes.append("Global parity")
                         if width:
                             notes.append(Message("Widest rotation spans {} wire{}", width, "s" if width != 1 else ""))

@@ -82,7 +82,7 @@ class TripleRegister(TensorRegister):
             return self.geometry.readout_batch
         return max(1, (self.budget - self.storage) // (128 * self.n))
 
-    def sampling_view(self, moment_order=None, *, coherent=False):
+    def sampling_view(self, moment_order=None, *, coherent=False, correction=None):
         """Try global readout before either local moments or a full sign sum."""
         if moment_order is None and not coherent:
             return self
@@ -100,7 +100,7 @@ class TripleRegister(TensorRegister):
                 self.storage -= self._amplitudes.nbytes
                 self._amplitudes = None
             self._parity, self.parity_info = triple_parity.stream_readout(
-                self.n, self._readout_stream, self.budget - self.storage
+                self.n, self._readout_stream, self.budget - self.storage, correction=correction
             )
             # The real-valued shot plan cannot supply complex phases.
             self._amp_stream = self._readout_stream
@@ -113,6 +113,8 @@ class TripleRegister(TensorRegister):
             error = self.parity_info["relative_operator_error_bound"]
             method = ("coherent parity readout" if "interference_directions" in self.parity_info
                       else "global parity readout")
+            if "householder_columns" in self.parity_info:
+                method = "Householder QR recombination"
             warnings.warn(
                 f"Approximate Triple sampling with {method}. "
                 f"Estimated relative operator error bound {error:.3g} before neural readout. "

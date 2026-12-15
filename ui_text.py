@@ -234,6 +234,7 @@ ZH_CN = {
     "Triple direct sampling · Parity readout": "Triple 直接采样 · 奇偶校验读出",
     "Triple approximate sampling · Order {} · Fidelity unknown": "Triple 近似采样 · {} 阶 · 保真度未知",
     "Coherent parity · Peak parity rank {}": "相干奇偶校验 · 峰值秩 {}",
+    "Householder QR · {} crossings · Peak columns {}": "豪斯霍尔德 QR 分解 · {} 个跨块连接 · 最大列数 {}",
     "Global parity": "全局奇偶校验",
     "Widest rotation spans {} wire{}": "最宽的旋转操作覆盖 {0} 个量子比特",
     "Max per-register operator error bound {:.3g}": "各寄存器中最大的算符误差上限为 {:.3g}",

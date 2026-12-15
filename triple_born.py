@@ -200,13 +200,17 @@ class BornReadout:
                 del branches
 
 
-def folded_readout(zs, rotations, word, constraints, available, info, hidden):
+def folded_readout(zs, rotations, word, constraints, available, info, hidden, *, recombine=None):
     """Fold amplitudes before squaring if pairs exceeded the workspace."""
     pivots = _pivots(x for (x, _, _), _ in rotations)
     measurements = list(_measurements(list(pivots.values()), zs, word, constraints))
     groups, packets = _groups(pivots, rotations, measurements)
     peak = max(map(int.bit_count, packets), default=0)
     info.update(amplitude_rank=len(pivots), amplitude_groups=len(packets), peak_amplitude_rank=peak)
+    if recombine is not None:
+        view = recombine(available, info, constraints)
+        if view is not None:
+            return view
     try:
         view = BornReadout(len(zs), constraints, measurements, groups, packets, word, available)
     except _TooWide:

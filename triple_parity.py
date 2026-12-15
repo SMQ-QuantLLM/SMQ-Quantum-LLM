@@ -319,7 +319,7 @@ def _measurement(n, bias, flips):
     return geometry
 
 
-def compile_readout(n, wiring, operators, *, available=None):
+def compile_readout(n, wiring, operators, *, available=None, recombine=None):
     """Accept only interned matrices and their wire indices, never a target."""
     if available is None:
         available = int(os.environ.get("SMQ_TENSOR_MB", "5120")) << 20
@@ -329,10 +329,10 @@ def compile_readout(n, wiring, operators, *, available=None):
         zs, packets, delta = _rotate(n, wiring, operators, expand=True)
     except _Unsupported as exc:
         return None, {"reason": str(exc)}
-    return _compile_frame(n, zs, packets, delta, available)
+    return _compile_frame(n, zs, packets, delta, available, recombine=recombine)
 
 
-def _compile_frame(n, zs, packets, delta, available):
+def _compile_frame(n, zs, packets, delta, available, *, recombine=None):
     widths = [(x | z).bit_count() for p in packets for (x, z, _), _ in p]
     info = dict(rotations=len(widths), largest_support=max(widths, default=0),
                 support_over_five=sum(w > 5 for w in widths), commuting_packets=len(packets),
@@ -350,7 +350,7 @@ def _compile_frame(n, zs, packets, delta, available):
         if constraints:
             info["constraints"] = constraints
         view = interference_readout(zs, packets[layer - 1:], incoming, constraints,
-                                     available - constraint_bytes(constraints), info)
+                                     available - constraint_bytes(constraints), info, recombine=recombine)
         if view is None:
             info["reason"] = reason + ". Paired parity sum exceeds the workspace"
             if "peak_amplitude_rank" in info:
@@ -461,12 +461,16 @@ def _paired_measurement(n, stream, available):
                           relative_operator_error_bound=error + bound)
 
 
-def stream_readout(n, stream, available):
+def stream_readout(n, stream, available, *, correction=None):
     """Build a shot plan from the reserved gate stream."""
+    def recombine(space, info, constraints):
+        from .triple_householder import householder_readout
+        return householder_readout(n, stream, space, info, constraints, correction)
+
     wires = iter(stream.wiring)
     geometry, info = compile_readout(
         n, zip(wires, wires, wires, strict=True), (op.numpy() for op in stream.operators),
-        available=available,
+        available=available, recombine=recombine,
     )
     if geometry is None and not info.get("constraints"):
         paired = _paired_measurement(n, stream, available)

@@ -285,7 +285,7 @@ class InterferenceReadout:
                 messages[key] = value / norm
 
 
-def interference_readout(zs, packets, word, constraints, available, info):
+def interference_readout(zs, packets, word, constraints, available, info, *, recombine=None):
     """Compile a complete paired sum or decline before allocating large tables."""
     n = len(zs)
     rotations = [(axis, angle) for packet in packets for axis, angle in packet if angle]
@@ -309,7 +309,8 @@ def interference_readout(zs, packets, word, constraints, available, info):
         limit = stored + peak - 1
     if best is None:
         from .triple_born import folded_readout
-        return folded_readout(zs, rotations, word, constraints, available - reserve, info, hidden)
+        return folded_readout(zs, rotations, word, constraints, available - reserve,
+                              info, hidden, recombine=recombine)
     code, stored, peak, carry = best
     steps = _compile(weights, code, hidden, outputs, carry)
     info.update(interference_directions=hidden, carried_directions=carry, output_directions=len(outputs),

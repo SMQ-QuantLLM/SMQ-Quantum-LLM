@@ -556,7 +556,10 @@ def _sample_counts_from_state(
             if use_triple:
                 if model.training or local[0].dtype != torch.float32:
                     raise ValueError("Triple sampling requires float32 inference")
-                readout = local[1].sampling_view(triple_moments, coherent=triple_coherent)
+                readout = local[1].sampling_view(
+                    triple_moments, coherent=triple_coherent,
+                    correction=getattr(model, "triple_correction", None),
+                )
             eff_batch = min(eff_batch, readout.readout_batch)
             if (getattr(local[1], "geometry", None) is not None
                     and not model.training and local[0].dtype == torch.float32):
