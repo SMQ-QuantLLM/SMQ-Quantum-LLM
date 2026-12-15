@@ -466,6 +466,53 @@ class _GeometrySampler:
 
 
 @torch.no_grad()
+def _triple_magnitude_estimates(model, state, words):
+    """Score words at unit temperature using the already compiled shot readouts.
+
+    The square root of the autoregressive probability gives a magnitude
+    estimate. The shot model carries no information about complex phase.
+    """
+    parts = list(register_states(state))
+    n = len(words[0])
+    chunk = max(1, (1 << 14) // n)
+    views = []
+    for wires, local in parts:
+        h, reg = local[:2]
+        view = reg._moments or reg._parity or reg
+        views.append((wires, h, view))
+        chunk = min(chunk, view.readout_batch)
+
+    estimates = {}
+    for start in range(0, len(words), chunk):
+        group = words[start:start + chunk]
+        raw = np.frombuffer("".join(group).encode("ascii"), dtype=np.uint8)
+        bits = torch.from_numpy((raw - 48).reshape(-1, n)).to(parts[0][1][0].device, torch.long)
+        log_prob = torch.zeros(len(group), device=bits.device, dtype=torch.float64)
+        for wires, h, view in views:
+            block = bits[:, wires]
+            history = torch.stack(list(view.conditionals(block)), dim=1)
+            forbidden = torch.isneginf(history)
+            history = history.masked_fill(forbidden, np.log(1e-12))
+            _, correction = model._decode_readout(h.expand(len(group), -1, -1), block, history)
+            logits = (history + correction).masked_fill(forbidden, -torch.inf)
+            # The sampler solves parity pivots exactly, bypassing its decoder.
+            fixed = set(getattr(view, "constraints", {}))
+            plan = getattr(getattr(view, "geometry", None), "plan", None)
+            if plan is not None:
+                fixed.update(i for i, (_, p) in enumerate(plan) if p == 0)
+            for i in fixed:
+                logits[:, i] = -torch.inf
+                logits[:, i].scatter_(1, history[:, i].argmax(-1, keepdim=True), 0.)
+            chosen = logits.double().log_softmax(-1).gather(2, block.unsqueeze(-1))
+            log_prob += chosen.sum((1, 2))
+        values = (0.5 * log_prob).exp()
+        if not torch.isfinite(values).all():
+            raise FloatingPointError("Nonfinite conditional probability")
+        estimates.update(zip(group, values.tolist()))
+    return estimates
+
+
+@torch.no_grad()
 def _sample_counts_from_state(
     model: QuantumLLM,
     n: int,

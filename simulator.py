@@ -208,7 +208,7 @@ class LLMQuantumSimulator:
     def neural_amplitudes_for_bitstrings(
         self, circuit, bitstrings: Sequence[str], n_qubits: int | None = None, *,
         max_bond: int | None = 32, pair_wires: bool = True, return_info: bool = False,
-        max_sign_work: int | None = None, _state=None,
+        max_sign_work: int | None = None, _state=None, _sign_progress=None,
     ):
         """Evaluate learned gates with Triple, preserving absolute complex phase.
 
@@ -280,16 +280,21 @@ class LLMQuantumSimulator:
 
         result = {}
         chunk = min(512, max(1, (1 << 14) // n))
-        first_wires, first = readers[0]
         for start in range(0, len(bitstrings), chunk):
             words = bitstrings[start:start + chunk]
             digits = np.frombuffer("".join(words).encode("ascii"), dtype=np.uint8)
             bits = torch.from_numpy((digits - ord("0")).reshape(-1, n))
-            logmag, phase = first.log_amplitudes(bits[:, first_wires])
-            for wires, reader in readers[1:]:
-                mag, factor = reader.log_amplitudes(bits[:, wires])
-                logmag += mag
-                phase *= factor
+            for i, (wires, reader) in enumerate(readers):
+                if _sign_progress is not None and hasattr(reader, "sign_width"):
+                    mag, factor = reader.log_amplitudes(
+                        bits[:, wires], progress=lambda offset, *args: _sign_progress(start + offset, *args))
+                else:
+                    mag, factor = reader.log_amplitudes(bits[:, wires])
+                if i == 0:
+                    logmag, phase = mag, factor
+                else:
+                    logmag += mag
+                    phase *= factor
             result.update(zip(words, (logmag.exp() * phase).tolist()))
         return (result, info) if return_info else result
 

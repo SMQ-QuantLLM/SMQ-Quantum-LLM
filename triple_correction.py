@@ -161,6 +161,23 @@ def _order(nodes, stride, fields, space):
         row, col = divmod(nodes[i], stride)
         return col // 2, row, col, -i if col % 2 else i
 
+    # Use the links between adjacent column pairs as boundaries along
+    # each wire. Within a column, finish one group across the rows before
+    # advancing to the next. Neighboring columns meet in reverse order.
+    rounds = {}
+    labels = []
+    for a, b in zip(nodes[::2], nodes[1::2], strict=True):
+        left = min(a, b) % stride
+        boundary = abs(a - b) == 1 and left % 2 and left + 1 < stride
+        for q in (a, b):
+            rounds[q] = rounds.get(q, 0) + int(boundary)
+            labels.append(rounds[q])
+
+    def by_link(i):
+        row, col = divmod(nodes[i], stride)
+        direction = 1 if col % 2 else -1
+        return col, direction * labels[i], -row, direction * i
+
     best, cost = None, None
 
     def consider(order, cuts=()):
@@ -189,17 +206,18 @@ def _order(nodes, stride, fields, space):
                 product = 16 * prod(shape)
                 extra = max(extra, previous + product)
                 previous = product
-            # The outgoing table has half the entries. Its norm needs
-            # one temporary real array after releasing the product.
-            extra = max(extra, previous + 8 * size, 12 * size)
-            peak = max(peak, live + extra)
-            if peak > space:
-                return
+            # The outgoing table has half the entries. _read releases
+            # all incoming messages before computing its real norm.
+            peak = max(peak, live + max(extra, previous + 8 * size))
             depth = 1
             for src, _ in inputs:
                 live -= sizes.pop(src, 0)
                 depth += depths.pop(src, 0)
             rescale.append(size == 2 or depth >= 16)
+            if rescale[-1]:
+                peak = max(peak, live + 12 * size)
+            if peak > space:
+                return
             if size > 2:
                 depths[i] = 0 if rescale[-1] else depth
                 sizes[i] = size * 8  # complex128, after summing one binary axis
@@ -207,7 +225,7 @@ def _order(nodes, stride, fields, space):
         best = code, permutations, rescale, width_size.bit_length() - 2, peak, tuple(cuts), work
         cost = work << len(cuts)
 
-    keys = (by_wire, by_pair) if stride > 1 else (by_wire,)
+    keys = (by_wire, by_pair, by_link) if stride > 1 else (by_wire,)
     for key in keys:
         consider(sorted(range(count), key=key))
     cuts = []
@@ -284,7 +302,7 @@ class CoherentSigns:
         if scalars:
             self.code[0] = [(i, shape) for i, shape in self.code[0] if i not in scalars]
 
-    def _read(self, bits, index):
+    def _read(self, bits, index, progress=None):
         phase = np.full(len(bits), self.phase, dtype=complex)
         logmag = np.zeros(len(bits))
         for a, b in self.cz:
@@ -304,7 +322,9 @@ class CoherentSigns:
                 scale[scale == 0] = 1.
                 logmag += np.log(scale)
                 phase /= scale
-        for inputs, rescale in zip(self.code, self.rescale, strict=True):
+        for step, (inputs, rescale) in enumerate(zip(self.code, self.rescale, strict=True)):
+            if progress is not None:
+                progress(index, self.cut_bits, step, len(self.code))
             values = [data[i].reshape(-1, *shape) for i, shape in inputs]
             for i, _ in inputs:
                 data[i] = None
@@ -319,7 +339,7 @@ class CoherentSigns:
                 del x
             del values
             if rescale:
-                scale = np.max(abs(out.reshape(len(out), -1)), axis=1)
+                scale = np.max(abs(out), axis=tuple(range(1, out.ndim)))
                 scale[scale == 0] = 1.
                 logmag += np.log(scale)
                 out /= scale.reshape((-1,) + (1,) * (out.ndim - 1))
@@ -333,16 +353,16 @@ class CoherentSigns:
         with np.errstate(divide='ignore'):
             return logmag + np.log(mag), phase / np.where(mag, mag, 1.)
 
-    def _sum(self, bits, start, stop):
+    def _sum(self, bits, start, stop, progress=None):
         if stop == start + 1:
-            return self._read(bits, start)
+            return self._read(bits, start, progress)
         # Add complex contributions at a common running log scale. Preserve
         # a compensation per query, including when a larger term arrives.
         scale = np.full(len(bits), -np.inf)
         total = np.zeros(len(bits), complex)
         residual = np.zeros_like(total)
         for index in range(start, stop):
-            logmag, phase = self._read(bits, index)
+            logmag, phase = self._read(bits, index, progress)
             peak = np.maximum(scale, logmag)
             base = np.where(np.isneginf(peak), 0., peak)
             factor = np.exp(scale - base)
@@ -382,10 +402,12 @@ class CoherentSigns:
         for index in range(start, stop):
             yield self.term(word, index)
 
-    def log_amplitudes(self, bits):
+    def log_amplitudes(self, bits, *, progress=None):
         rows = bits.detach().cpu().numpy().astype(bool)
-        logs, phases = zip(*(self._sum(rows[i:i+self.batch], 0, self.term_count)
-                             for i in range(0, len(rows), self.batch)))
+        def read_batch(i):
+            report = None if progress is None else lambda *args: progress(i, *args)
+            return self._sum(rows[i:i+self.batch], 0, self.term_count, report)
+        logs, phases = zip(*(read_batch(i) for i in range(0, len(rows), self.batch)))
         return tuple(torch.as_tensor(np.concatenate(x), device=bits.device) for x in (logs, phases))
 
 

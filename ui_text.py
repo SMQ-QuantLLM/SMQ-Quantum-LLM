@@ -4,8 +4,8 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
-    "Neural estimates stream complete interference sums of learned gates. "
-    "Studio keeps the shots if the sum exceeds its work limit."
+    "Neural estimates stream the complex sum. While it runs, Triple can estimate |ψ| "
+    "from the sampling model. Stop the sum at any time to keep the shots."
 )
 
 ZH_CN = {
@@ -53,11 +53,22 @@ ZH_CN = {
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     SAMPLING_TIP: (
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
-        "神经网络振幅估算以流式方式对已学习的量子门进行完整的干涉求和。"
-        "若计算量超出上限，仍会保留采样结果。"
+        "神经网络以流式方式进行复数求和。计算期间，Triple 可以通过采样模型估算 |ψ|。"
+        "可随时停止求和并保留采样结果。"
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",
+    "Stop amplitude sum": "停止振幅求和",
+    "Stopping complex sum…": "正在停止复数求和…",
+    "Complex sum in progress": "正在进行复数求和",
+    "Complex sum stopped": "已停止复数求和",
+    "Magnitude preview unavailable. {}": "无法预览振幅大小。{}",
+    "Sampler |ψ| preview at unit temperature · Can be highly inaccurate": "温度为 1 时的采样模型 |ψ| 预览 · 误差可能很大",
+    "Est. |ψ|": "估算 |ψ|",
+    "Est. P": "估算概率",
+    "{} elapsed": "已用时 {}",
+    "Triple · Batch starts at word {:,}/{:,} · Pass {:,}/{} · Sign {:,}/{:,}":
+        "Triple · 本批起始比特串 {:,}/{:,} · 第 {:,}/{} 次 · 符号 {:,}/{:,}",
     "Triple direct amplitudes from learned gates": "Triple 直接从已学习的量子门计算振幅",
     "Triple phase reduction · Estimated absolute amplitude error ≤ {:.3g}":
         "Triple 相位化简 · 估计振幅绝对误差 ≤ {:.3g}",
@@ -241,8 +252,8 @@ ZH_CN = {
         "Triple 旋转重组 · 额外舍入误差 ≤ {:.3g}",
     "Computing Triple amplitudes for displayed states …": "正在使用 Triple 计算所显示量子态的振幅…",
     "Amplitudes unavailable": "无法获得振幅",
-    "Enable neural amplitude estimates to try a bounded Triple parity sum.":
-        "启用神经网络振幅估算以尝试在工作空间限制内进行 Triple 奇偶求和。",
+    "Enable neural amplitude estimates to stream the complex sum.":
+        "启用神经网络振幅估算，以流式方式进行复数求和。",
     "Absolute amplitudes": "绝对振幅",
     "Absolute amplitudes from fitted gates": "由拟合量子门计算的绝对振幅",
     "exact statevector skipped (n={} > 20)": "已跳过精确态矢量计算（n={} > 20）",

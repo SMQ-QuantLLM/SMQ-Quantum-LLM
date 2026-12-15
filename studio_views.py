@@ -551,7 +551,8 @@ class ReadoutChart(W.QAbstractScrollArea):
     def _layout(self):
         w = self.viewport().width()
         self.left = 67
-        self.right = 109 if self.mode == 0 and w >= 570 and self.viewport().height() >= 164 else 18
+        phase = self.result and self.result.get("llm_amp_map") is not None
+        self.right = 109 if self.mode == 0 and phase and w >= 570 and self.viewport().height() >= 164 else 18
         space = max(1, w - self.left - self.right)
         count = len(getattr(self, "items", ()))
         n = self.result["n"] if self.result else 0
@@ -606,9 +607,12 @@ class ReadoutChart(W.QAbstractScrollArea):
             shots = self.ui(Message("{:,} shots", row["count"]))
             lines = [f"|{short_bits(row['bits'], 40)}⟩    ·    {shots}"]
             if self.mode == 0:
-                lines.append(
-                    f"{self.ui('Model')}    {format_flex(row['llm_mag'])}    {format_phase_pi(row['llm_amp'])}"
-                )
+                if row["llm_amp"] is None:
+                    lines.append(f"{self.ui('Est. |ψ|')}    {format_flex(row['llm_mag'])}")
+                else:
+                    lines.append(
+                        f"{self.ui('Model')}    {format_flex(row['llm_mag'])}    {format_phase_pi(row['llm_amp'])}"
+                    )
                 if row["exact_amp"] is not None:
                     lines.append(
                         f"{self.ui('Exact')}    {format_flex(row['exact_mag'])}    {format_phase_pi(row['exact_amp'])}"
@@ -709,6 +713,8 @@ class ReadoutChart(W.QAbstractScrollArea):
         has_exact = self.result["exact_amps" if mode == 0 else "exact_probs"] is not None
         if mode == 2:
             legend = [("⟨X⟩", MINT), ("⟨Y⟩", BLUE), ("⟨Z⟩", LILAC), ("⟨ZZ⟩", GOLD)]
+        elif self.result.get("magnitude_estimates"):
+            legend = [("Est. |ψ|", MINT)] if mode == 0 else [("Est. P", MINT), ("Sampled", BLUE)]
         elif self.result.get("llm_amp_map") is None:
             legend = [("Sampled", BLUE)]
         else:
@@ -721,7 +727,7 @@ class ReadoutChart(W.QAbstractScrollArea):
         for label, col in legend:
             label = self.ui(label)
             p.setPen(Qt.NoPen)
-            if mode == 0 and col == MINT:
+            if mode == 0 and col == MINT and self.result.get("llm_amp_map") is not None:
                 spectrum = QLinearGradient(x, 14, x + 10, 24)
                 for k, tint in enumerate((MINT, BLUE, LILAC)):
                     spectrum.setColorAt(k / 2, QColor(tint))
@@ -798,7 +804,7 @@ class ReadoutChart(W.QAbstractScrollArea):
                 x = cx + (j - (count - 1) / 2) * step
                 y = origin - v * scale
                 color = legend[j][1]
-                if mode == 0:
+                if mode == 0 and row["llm_phase"] is not None:
                     angle = row["llm_phase" if j == 0 else "exact_phase"]
                     if j == 0:
                         color = phase_to_hex(angle, 72, 63)

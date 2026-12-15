@@ -1049,6 +1049,11 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.ui.bind(self.activity.setText, "")
 
     def run(self):
+        if self.busy == "summing":
+            self._stop_amplitudes.set()
+            self.run_button.setEnabled(False)
+            self._status("Stopping complex sum…", BLUE)
+            return
         if self.busy or self.sim is None:
             return
         values = []
@@ -1143,6 +1148,17 @@ class Studio(W.QMainWindow, _StudioJobs):
                 self._status(value, BLUE)
             elif kind in ("progress", "sample_progress"):
                 self._progress(value, kind == "sample_progress")
+            elif kind == "amplitude_preview":
+                self.busy = "summing"
+                self.progress.setRange(0, 0)
+                self.ui.bind(self.run_button.setText, "Stop amplitude sum")
+                self.run_button.setEnabled(True)
+                self._show_result(value)
+            elif kind == "sign_progress":
+                if not self._stop_amplitudes.is_set():
+                    self._status(value, BLUE)
+                    self.ui.bind(self.activity.setText,
+                                 Message("{} elapsed", format_duration(time.perf_counter() - self.started)))
             elif kind == "result":
                 self._busy("", "Run complete")
                 self._show_result(value)
@@ -1180,8 +1196,9 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.chart.active = ""
         for i, key in ((0, "llm_amp_map"), (2, "obs")):
             tab = self.tabs.button(i)
-            tab.setEnabled(res[key] is not None)
-            self.ui.bind(tab.setToolTip, "Use Standard sampling for this view." if res[key] is None else "")
+            enabled = res[key] is not None or (i == 0 and bool(res.get("magnitude_estimates")))
+            tab.setEnabled(enabled)
+            self.ui.bind(tab.setToolTip, "" if enabled else "Use Standard sampling for this view.")
         self.all_columns.setVisible(res["llm_amp_map"] is not None and res.get("triple_moments") is None)
         if not self.tabs.button(self.mode).isEnabled():
             self.tabs.button(1).setChecked(True)
@@ -1239,16 +1256,21 @@ class Studio(W.QMainWindow, _StudioJobs):
         table.setUpdatesEnabled(True)
         table.scrollToTop()
         self._filter_rows()
-        self._status(
-            Message("Run complete   ·   {:,} qubits   ·   {:,} gates   ·   {:,} shots",
-                    res["n"], res["gates"], res["shots"])
-        )
+        if self.busy == "summing":
+            self._status("Complex sum in progress", BLUE)
+        elif res.get("amplitude_stopped"):
+            self._status("Complex sum stopped", GOLD)
+        else:
+            self._status(Message("Run complete   ·   {:,} qubits   ·   {:,} gates   ·   {:,} shots",
+                                 res["n"], res["gates"], res["shots"]))
         self.ui.bind(self.activity.setText, f"{ms:.1f} ms   ·   {self.sim.device.upper()}")
 
     def _table_text(self):
         neural = self.last and self.last.get("neural_amplitudes", False)
-        titles = [self.ui("Neural ψ (estimate)" if neural and key == "llm_amp" else title)
-                  for key, title, _ in COLUMNS]
+        labels = {"llm_amp": "Neural ψ (estimate)"} if neural else {}
+        if self.last and self.last.get("magnitude_estimates"):
+            labels.update(llm_mag="Est. |ψ|", llm_prob="Est. P")
+        titles = [self.ui(labels.get(key, title)) for key, title, _ in COLUMNS]
         self.table.setHorizontalHeaderLabels(titles)
         hint = self.ui("Double-click for state details")
         for i in range(self.table.rowCount()):
@@ -1266,7 +1288,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         for i, (key, _, width) in enumerate(COLUMNS):
             hide = i >= 7 and not full
             if key.startswith("llm_") and self.last["llm_amp_map"] is None:
-                hide = True
+                hide = not (self.last.get("magnitude_estimates") and key in ("llm_prob", "llm_mag"))
             if key.startswith("exact"):
                 hide = hide or self.last["exact_probs" if key == "exact_prob" else "exact_amps"] is None
             self.table.setColumnHidden(i, hide)
