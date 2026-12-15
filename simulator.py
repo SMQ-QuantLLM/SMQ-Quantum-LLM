@@ -265,6 +265,10 @@ class LLMQuantumSimulator:
                         info["resolved_crossings"] = info.get("resolved_crossings", 0) + grouped.resolved_crossings
                         info["resolution_bound"] = info.get("resolution_bound", 0.) + grouped.resolution_bound
                         info["independent_signs"] = info.get("independent_signs", 0) + grouped.independent_signs
+                        if grouped.tile_windows:
+                            info["tile_windows"] = info.get("tile_windows", 0) + grouped.tile_windows
+                            info["tiled_workspace_bytes"] = max(
+                                info.get("tiled_workspace_bytes", 0), grouped.workspace_bytes + reg.storage)
                     plan = grouped
                     info["block_readout"] = True
                 elif one_shot and plan.term_count > 1:

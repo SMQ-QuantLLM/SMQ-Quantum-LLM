@@ -6,6 +6,7 @@ Every kept crossing has its own independent sign. Optional one-pass
 projection replaces selected crossings with local unitary factors.
 """
 from collections import Counter
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -128,7 +129,9 @@ def _frontier_orders(n, links, stride, space):
     # A consumed set determines the open links. Keep its cheapest ordering
     # and compare alternatives by peak live signs, then total sweep work.
     paths = {0: (0, 0, 0, ())}
-    limit = (space // 16).bit_length()
+    # This search prices symbolic boundaries. A tiled section can carry
+    # another boundary's worth of unchanged signs outside its working set.
+    limit = 2 * (space // 16).bit_length()
     for _ in wires:
         candidates = {}
         for mask, (peak, cost, live, path) in paths.items():
@@ -160,7 +163,71 @@ def _frontier_orders(n, links, stride, space):
     yield fused
 
 
-def _layout(n, ops, blocks, space, work, projected=None):
+@dataclass(frozen=True)
+class _Window:
+    """A run of blocks whose unchanged signs index disjoint slices."""
+    fixed: int
+    enter: tuple
+    leave: tuple
+    steps: list
+
+
+def _tile_schedule(live, incoming, space, start=0):
+    """Split only oversized regions, reserving their endpoints during recursion.
+
+    Edge IDs are unique per encounter. An ID present at both ends cannot
+    have been consumed or changed anywhere in between, even if the two
+    wires interact again. Fixing it never requires resumming a prefix.
+    """
+    # Allow input and result plus half a permutation copy (16+16+8 bytes
+    # per entry). A larger copy needs its own single-step window below.
+    cap = (space // 40).bit_length() - 1
+    if max(len(live[0]), len(live[-1])) > cap:
+        return None
+    steps = []
+    peak = windows = i = 0
+    while i + 1 < len(live):
+        a, b = live[i:i + 2]
+        scratch = max((32 << len(a)) + (16 << len(b)), 24 << len(b))
+        if len(b) <= cap and scratch <= space:
+            before = incoming[start + i]
+            keep = tuple(j for j, edge in enumerate(a) if edge not in before)
+            perm = keep + tuple(a.index(edge) for edge in before)
+            steps.append((start + i, perm, (2,) * len(b)))
+            peak = max(peak, scratch)
+            i += 1
+            continue
+
+        j = i + 1
+        while len(live[j]) > cap:
+            j += 1
+        b = live[j]
+        # Equal widths can reuse the source buffer one slice at a time.
+        endpoints = (16 << len(a)) + (0 if len(a) == len(b) else 16 << len(b))
+        remaining = space - endpoints
+        child_cap = (remaining // 40).bit_length() - 1
+        needed = max(map(len, live[i:j + 1])) - child_cap
+        common = tuple(edge for edge in a if edge in b)[:needed]
+        if not common:
+            return None
+
+        def leading(row):
+            return (tuple(row.index(edge) for edge in common) +
+                    tuple(k for k, edge in enumerate(row) if edge not in common))
+
+        reduced = [tuple(edge for edge in row if edge not in common) for row in live[i:j + 1]]
+        child = _tile_schedule(reduced, incoming, remaining, start + i)
+        if child is None:
+            return None
+        substeps, scratch, nested = child
+        steps.append(_Window(len(common), leading(a), tuple(np.argsort(leading(b))), substeps))
+        peak = max(peak, endpoints + scratch)
+        windows += 1 + nested
+        i = j
+    return steps, peak, windows
+
+
+def _layout(n, ops, blocks, space, work, projected=None, *, tiled=False):
     """Price all live boundaries and response matrices before allocating any."""
     owner = [None] * n
     for i, block in enumerate(blocks):
@@ -192,6 +259,7 @@ def _layout(n, ops, blocks, space, work, projected=None):
         outgoing[min(i, j)].append(edge)
 
     active, steps = [], []
+    live = [()]
     total = stored = width = peak = 0
     for block, local, before, after in zip(blocks, gates, incoming, outgoing, strict=True):
         p, q = len(before), len(after)
@@ -205,7 +273,8 @@ def _layout(n, ops, blocks, space, work, projected=None):
         width = max(width, len(active), p + q)
         # Two copies of the incoming labels when reordering, selected
         # kernels, the new boundary and its real normalization buffer.
-        peak = max(peak, 32 * (1 << len(active)) + 24 * (1 << (remaining + q)) + 48 * size)
+        scratch = 0 if tiled else (32 << len(active)) + (24 << (remaining + q))
+        peak = max(peak, scratch + 48 * size)
         if total > work or stored + peak > space:
             return None
         consumed = set(before)
@@ -213,7 +282,20 @@ def _layout(n, ops, blocks, space, work, projected=None):
         perm = (0,) + tuple(1 + active.index(edge) for edge in keep + before)
         steps.append((block, local, perm, p, q))
         active = keep + after
-    return total, stored, peak, width, steps
+        if tiled:
+            live.append(tuple(active))
+    schedule, windows = None, 0
+    if tiled:
+        # Reserve one decoded word, slice iterators and normalization scalars.
+        overhead = 24 * n + (64 << 10)
+        if space <= stored + overhead:
+            return None
+        result = _tile_schedule(live, incoming, space - stored - overhead)
+        if result is None:
+            return None
+        schedule, scratch, windows = result
+        peak = max(peak, scratch + overhead)
+    return total, stored, peak, width, schedule, windows, steps
 
 
 def _kernel(block, gates, perm, p, q, *, phase_basis=False):
@@ -302,7 +384,8 @@ class BlockReadout:
     term_count = 1
 
     def __init__(self, layout, phase, output_cz, space, *, phase_basis=False, projected=0):
-        self.work_per_term, stored, peak, self.sign_width, steps = layout
+        (self.work_per_term, stored, peak, self.sign_width,
+         self._schedule, self.tile_windows, steps) = layout
         self.workspace_bytes = stored + peak
         self.batch = min((space - stored) // peak, max(1, (4 << 20) // peak))
         self._space, self._peak = space - stored, peak
@@ -313,7 +396,7 @@ class BlockReadout:
         if phase_basis:
             self.projected_crossings = projected
             self.independent_signs = sum(step[-1] for step in steps)
-            self.batch = max(1, self._space // (peak + self._query_bytes))
+            self.batch = 1 if self._schedule is not None else max(1, self._space // (peak + self._query_bytes))
             self.query_batch = self.batch
         self.kernels = [_kernel(*step, phase_basis=phase_basis) for step in steps]
         self.phase = phase
@@ -379,6 +462,10 @@ class BlockReadout:
         return self._finish(bits, value, lx[i] + ly[j])
 
     def _read(self, bits, offset, progress):
+        if self._schedule is not None:
+            logs = np.zeros(1)
+            x = self._sweep(np.array(1.+0j), self._schedule, bits[0], offset, progress, logs)
+            return self._finish(bits, x.reshape(1), logs)
         rows = len(bits)
         x = np.ones((rows, 1), dtype=np.complex128)
         logs = np.zeros(rows)
@@ -393,6 +480,39 @@ class BlockReadout:
                 _normalize(x, logs)
         return self._finish(bits, x.reshape(rows), logs)
 
+    def _sweep(self, x, steps, bits, offset, progress, logs=None):
+        """Apply the selected responses once per sign assignment."""
+        for step in steps:
+            if isinstance(step, _Window):
+                x = self._window(x, step, bits, offset, progress)
+            else:
+                i, perm, shape = step
+                if progress is not None:
+                    progress(offset, 0, 0, i, len(self.kernels))
+                block, _, kernel = self.kernels[i]
+                index = bits[block[0]]
+                if len(block) == 2:
+                    index = 2 * index + bits[block[1]]
+                x = (x.transpose(perm).reshape(-1, kernel.shape[1]) @ kernel[index]).reshape(shape)
+                if (i + 1) % 16:
+                    continue
+            # Scale only complete boundaries. Scaling individual slices
+            # independently would change their relative weights at the join.
+            if logs is not None:
+                scale = np.max(abs(x))
+                if scale:
+                    x /= scale
+                    logs[0] += np.log(scale)
+        return x
+
+    def _window(self, x, window, bits, offset, progress):
+        source = x.transpose(window.enter)
+        target = source if x.ndim == len(window.leave) else np.empty((2,) * len(window.leave), complex)
+        for key in np.ndindex((2,) * window.fixed):
+            target[key] = self._sweep(source[key], window.steps, bits, offset, progress)
+            progress = None  # report each block once, in sweep order
+        return target.transpose(window.leave)
+
     def _finish(self, bits, value, logs):
         value *= self.phase
         for a, b in self.output_cz:
@@ -403,7 +523,7 @@ class BlockReadout:
 
     def log_amplitudes(self, bits, *, progress=None):
         rows = bits.detach().cpu().numpy().astype(np.uint8, copy=False)
-        shared = self._shared(rows, progress)
+        shared = self._shared(rows, progress) if self._schedule is None else None
         if shared is None:
             results = (self._read(rows[i:i + self.batch], i, progress) for i in range(0, len(rows), self.batch))
             shared = tuple(np.concatenate(part) for part in zip(*results))
@@ -419,6 +539,8 @@ def compile_blocks(n, ops, phase, output_cz, space, work, *, phase_basis=False, 
     groups = (_pairs(n, links), [(q,) for q in range(n)])
     orders = [sorted(blocks, key=lambda block: (block[0] % step, block[0] // step))
               for blocks in groups for step in dict.fromkeys((stride, 1))]
+    tried = []
+
     def complete_orders():
         yield from orders
         # Search when an ordinary block sweep cannot fit even one word
@@ -428,10 +550,18 @@ def compile_blocks(n, ops, phase, output_cz, space, work, *, phase_basis=False, 
 
     best = None
     for order in complete_orders():
+        tried.append(order)
         candidate = _layout(n, ops, order, space, work)
         if candidate is not None and (best is None or candidate[:3] < best[:3]):
             best = candidate
             work = best[0]
+    if best is None and phase_basis:
+        # Try all the same orders with local tiling before discarding signs.
+        for order in tried:
+            candidate = _layout(n, ops, order, space, work, tiled=True)
+            if candidate is not None and (best is None or candidate[:3] < best[:3]):
+                best = candidate
+                work = best[0]
     if best is not None:
         return BlockReadout(best, phase, output_cz, space, phase_basis=phase_basis)
     if projection_work is None:
