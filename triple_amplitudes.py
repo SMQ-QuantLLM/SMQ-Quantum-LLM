@@ -13,7 +13,7 @@ import torch
 
 from .tetrahedron import _bits
 from .triple_interference import _indices, _schedule, _TooWide, _xor
-from .triple_parity import _mul, _rotate, _signed_groups, _Unsupported, stream_workspace
+from .triple_parity import _mul, _pivots, _rotate, _signed_groups, _Unsupported, stream_workspace
 from .vertex_field import _min_degree
 
 
@@ -260,13 +260,97 @@ def _amplitude_schedule(weights, hidden, available):
     return original
 
 
+def _flip_table(word, rotations, available):
+    """Combine histories with the same XOR displacement, including crossing signs."""
+    basis = _pivots(x for (x, _, _), _ in rotations)
+    width = len(basis)
+    if (128 << width) > available:
+        raise _TooWide
+    axes = list(basis.values())
+    indices = {pivot: 1 << i for i, pivot in enumerate(basis)}
+    labels = np.arange(1 << width, dtype=np.intp)
+    weights = np.zeros(len(labels), dtype=complex)
+    weights[0] = 1.
+    for (x, z, r), angle in rotations:
+        flip = 0
+        while x:
+            pivot = x.bit_length() - 1
+            flip ^= indices[pivot]
+            x ^= basis[pivot]
+        mask = sum(((z & v).bit_count() & 1) << j for j, v in enumerate(axes))
+        sign = 1 - 2 * (np.bitwise_count(labels & mask).astype(np.int8) & 1)
+        s = -1j * sin(pi * angle / 2) * 1j ** ((r + 2 * (z & word).bit_count()) % 4)
+        c = 0. if abs(angle) == 1 else cos(pi * angle / 2)
+        weights = c * weights + s * (sign * weights)[labels ^ flip]
+    # Unit X factors only carry the endpoint labels. The coefficients above
+    # already include every sine, cosine, and crossing between rotations.
+    return [((x, 0, 0), 0.) for x in axes], weights
+
+
+def _project_rotations(zs, packets, assignments):
+    """Keep the full flip span and a bounded number of interfering choices.
+
+    Independent flips require no sum once the output is fixed. Prefer the
+    rotations farthest from a deterministic Pauli when extending the basis.
+    A projected rotation is a unitary on the whole register, so estimates
+    have a common normalization and phase across all requested outputs.
+    """
+    word, scalar, rotations = _reduce(packets)
+    basis = _pivots(x for x, _, _ in zs)
+    extra = int(assignments).bit_length() - 1
+    projected = set()
+    for i in sorted(range(len(rotations)), key=lambda i: -abs(remainder(rotations[i][1], 1.))):
+        (x, _, _), angle = rotations[i]
+        if not x or angle == round(angle):
+            continue
+        while x:
+            key = x.bit_length() - 1
+            if key not in basis:
+                basis[key] = x
+                break
+            x ^= basis[key]
+        else:
+            if extra:
+                extra -= 1
+            else:
+                projected.add(i)
+
+    # Move the deterministic Pauli product to the input. Anticommuting
+    # rotations reverse sign. Preserve the global spinor phase as well.
+    pauli = (0, 0, 0)
+    kept = []
+    for i in reversed(range(len(rotations))):
+        axis, angle = rotations[i]
+        if i in projected or angle == round(angle):
+            turns = round(angle)
+            scalar *= (-1j) ** (turns % 4)
+            if turns & 1:
+                pauli = _mul(pauli, axis)
+            continue
+        x, z, _ = axis
+        a, b, _ = pauli
+        if ((a & z).bit_count() + (b & x).bit_count()) & 1:
+            angle = -angle
+        kept.append((axis, angle))
+    x, z, r = pauli
+    scalar *= 1j ** ((r + 2 * (word & z).bit_count()) % 4)
+    return (word ^ x, scalar, kept[::-1]), len(projected), len(rotations)
+
+
 class AmplitudePlan:
     """Compile once for a batch of words. No output probability table is built."""
 
-    def __init__(self, zs, packets, xs, gates, phase, available):
+    def __init__(self, zs, packets, xs, gates, phase, available, *, assignments=None, fold=False):
         n = len(zs)
         self.xs = xs
-        self.word, scalar, rotations = _reduce(packets)
+        if assignments is None:
+            self.word, scalar, rotations = _reduce(packets)
+        else:
+            reduced, self.projected_rotations, self.total_rotations = _project_rotations(zs, packets, assignments)
+            self.word, scalar, rotations = reduced
+        self.folded = None
+        if fold:
+            rotations, self.folded = _flip_table(self.word, rotations, available)
         # Charge packed pivot, selector and crossing masks before allocating.
         size = n + len(rotations)
         self.nbytes = size * (256 + 8 * ((size + 7) // 8))
@@ -274,6 +358,27 @@ class AmplitudePlan:
             raise _TooWide
         self.pivots, frame, selectors, hidden = _coordinates(rotations, zs)
         self.logmag = -.5 * len(frame) * log(2.)
+        if fold:
+            # The only remaining ambiguity is the intersection of the
+            # rotation span and the measurement frame. Solve it once.
+            self.nbytes += self.folded.nbytes + (32 << hidden)
+            if self.nbytes + (96 << hidden) > available:
+                raise _TooWide
+            self.offsets = np.zeros(1 << hidden, dtype=np.intp)
+            size = len(rotations)
+            for j in range(hidden):
+                delta = sum(((s >> j) & 1) << k for k, s in enumerate(selectors[:size]))
+                self.offsets[1 << j:2 << j] = self.offsets[:1 << j] ^ delta
+            self.frame_factors = list(_factors(rotations, zs, self.word, frame, selectors))[size:]
+            self.labels = np.arange(1 << hidden, dtype=np.intp)
+            self.kernel = np.ones(len(self.labels), dtype=complex)
+            for (x, z), factor in self.frame_factors:
+                lo = np.bitwise_count(self.labels & x) & 1
+                hi = np.bitwise_count(self.labels & z) & 1
+                self.kernel *= factor[-1][lo + 2 * hi]
+            self.reference, anchor = _anchor(n, gates)
+            self.phase = phase * scalar * anchor
+            return
         weights, self.constants = [], []
         for axes, factor in _factors(rotations, zs, self.word, frame, selectors):
             if any(axes):
@@ -320,6 +425,28 @@ class AmplitudePlan:
             sign = ((solution & crossing).bit_count() ^ bool(output & wire)) & 1
             return int(bool(solution & bit)) | (sign << 1)
 
+        if self.folded is not None:
+            # Shifting a quadratic phase adds one linear Walsh character
+            # and a scalar. Keep the common quadratic kernel across words.
+            mask = 0
+            for (x_axis, z_axis), factor in self.frame_factors:
+                delta = shift(factor)
+                phase *= factor[-1][delta]
+                if delta & 1:
+                    mask ^= z_axis
+                    if factor[-1][1].imag:
+                        mask ^= x_axis
+                if delta & 2:
+                    mask ^= x_axis
+            values = self.folded[self.offsets ^ (solution & (len(self.folded) - 1))]
+            values *= self.kernel
+            if mask:
+                values[(np.bitwise_count(self.labels & mask) & 1) != 0] *= -1
+            total = values.sum()
+            if not total:
+                return -np.inf, 1.
+            return logmag + log(abs(total)), phase * total / abs(total)
+
         for factor in self.constants:
             value = factor[-1][shift(factor)]
             scale = abs(value)
@@ -364,7 +491,7 @@ class AmplitudePlan:
                 torch.tensor(phases, device=bits.device, dtype=torch.complex128))
 
 
-def compile_amplitudes(n, stream, available):
+def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None):
     frame = {}
     wires = iter(stream.wiring)
     try:
@@ -372,13 +499,28 @@ def compile_amplitudes(n, stream, available):
         if available <= 0:
             raise _TooWide
         zs, packets, error = _rotate(n, zip(wires, wires, wires, strict=True),
-                                      (op.numpy() for op in stream.operators), frame=frame)
+                                     (op.numpy() for op in stream.operators), frame=frame,
+                                     expand=neural)
         plan = AmplitudePlan(zs, packets, available=available, **frame)
         plan.error = error
         return plan
     except _Unsupported as exc:
         raise UnsupportedFit(str(exc)) from exc
     except _TooWide as exc:
+        if neural:
+            if not frame:
+                raise AmplitudesUnavailable("Triple phase masks exceed the workspace") from exc
+            try:
+                plan = AmplitudePlan(zs, packets, available=available, fold=True, **frame)
+            except _TooWide:
+                if max_bond is None:
+                    raise AmplitudesUnavailable("Triple parity sum exceeds the workspace") from exc
+                try:
+                    plan = AmplitudePlan(zs, packets, available=available, assignments=max_bond, **frame)
+                except _TooWide:
+                    raise AmplitudesUnavailable("Triple parity estimate exceeds the workspace") from exc
+            plan.error = error
+            return plan
         # A wide Pauli table can have a small spatial boundary. Keep the
         # gate stream available if the user needs to inspect separate terms.
         from .triple_strips import compile_strips

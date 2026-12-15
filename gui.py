@@ -481,23 +481,26 @@ class _StudioJobs:
                             amp_map, info = sim.neural_amplitudes_for_bitstrings(
                                 qc, words, n, return_info=True, _state=state,
                             )
-                        except (TensorBudgetExceeded, FloatingPointError, torch.linalg.LinAlgError) as exc:
+                        except (AmplitudesUnavailable, TensorBudgetExceeded, FloatingPointError,
+                                torch.linalg.LinAlgError) as exc:
                             amp_map = None
                             notes[:0] = ["Neural estimates unavailable", str(exc)]
                         else:
                             res["neural_info"] = info
-                            if "amplitude_error_bound" in info:
-                                detail = Message("Triple phase reduction · Estimated absolute amplitude error ≤ {:.3g}",
-                                                 info["amplitude_error_bound"])
-                            elif info["method"] == "triple":
-                                detail = "Triple direct amplitudes from learned gates"
-                            elif info["truncations"]:
-                                detail = Message("{:,} bond truncations at rank {}", info["truncations"], info["max_bond"])
+                            details = ["Neural amplitude estimates"]
+                            if "projected_rotations" in info:
+                                details.append(Message(
+                                    "Triple projected {:,} of {:,} rotations · Amplitude accuracy unknown",
+                                    info["projected_rotations"], info["total_rotations"]))
+                            elif "fit_error" in info:
+                                details.append(Message("Triple parity sum · Max per-register operator error bound {:.3g}",
+                                                       info["fit_error"]))
+                            elif "amplitude_error_bound" in info:
+                                details.append(Message("Triple phase reduction · Estimated absolute amplitude error ≤ {:.3g}",
+                                                       info["amplitude_error_bound"]))
                             else:
-                                detail = "No bond truncation"
-                            notes[:0] = ["Neural amplitude estimates", detail]
-                            if info["paired_sites"]:
-                                notes.insert(2, Message("Two-wire sites {}", info["paired_sites"]))
+                                details.append("Triple direct amplitudes from learned gates")
+                            notes[:0] = details
                     else:
                         self.q.put(("status", "Computing Triple amplitudes for displayed states …"))
                         bits = np.frombuffer("".join(words).encode("ascii"), np.uint8).reshape(-1, n) - 48
@@ -508,7 +511,7 @@ class _StudioJobs:
                         except (AmplitudesUnavailable, TensorBudgetExceeded) as exc:
                             amp_map = None
                             notes.extend(["Amplitudes unavailable", str(exc),
-                                          "Enable neural amplitude estimates for a separate calculation."])
+                                          "Enable neural amplitude estimates to try a bounded Triple parity sum."])
                         else:
                             amp_map = dict(zip(words, amps.tolist()))
                             fitted = any(getattr(reg, "_amplitudes", None) is not None for reg in registers)

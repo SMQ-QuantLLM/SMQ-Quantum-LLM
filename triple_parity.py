@@ -50,7 +50,7 @@ def _diagonal(t):
     return np.diag([1., np.exp(1j * pi * t)])
 
 
-def _decode(op):
+def _decode(op, *, expand=False):
     """Fit a unitary to a learned matrix and price the discarded residual."""
     if not np.isfinite(op).all():
         raise _Unsupported("Nonfinite operator")
@@ -77,6 +77,26 @@ def _decode(op):
         steps = [before, ("H", 0), after]
 
     scale = np.vdot(target, op) / len(op)
+    if expand and np.linalg.norm(op - scale * target) > 1e-5 * abs(scale):
+        # The amplitude frame can carry several elementary operations per
+        # prediction. Check the whole reconstructed matrix, including phase.
+        if len(op) == 2:
+            v = 2 * atan2(abs(op[1, 0]), abs(op[0, 0])) / pi
+            u = _phase(op[1, 0]) - _phase(op[0, 0]) + .5
+            w = _phase(op[0, 1]) - _phase(op[0, 0]) + .5
+            target = _diagonal(u) @ _H @ _diagonal(v) @ _H @ _diagonal(w)
+            steps = [("D", w), ("H", 0), ("D", v), ("H", 0), ("D", u)]
+        elif abs(op[1, 2]) > abs(op[1, 1]):
+            target = np.eye(4)[[0, 2, 1, 3]]
+            steps = [("CX", 0), ("CX_REVERSE", 0), ("CX", 0)]
+        else:
+            # Express the four diagonal entries using a, b, and a XOR b.
+            b, a, both = (_phase(x * op[0, 0].conjugate()) for x in op.diagonal()[1:])
+            cross = (a + b - both) / 2
+            target = np.diag(np.exp(1j * pi * np.array([0., b, a, both])))
+            steps = [("D", a - cross), ("D_SECOND", b - cross),
+                     ("CX", 0), ("D_SECOND", cross), ("CX", 0)]
+        scale = np.vdot(target, op) / len(op)
     if not scale or not np.isfinite(scale):
         raise _Unsupported("No supported unitary close to this operator")
     error = float(np.linalg.norm(op / scale - target, 2))
@@ -96,8 +116,8 @@ def _commute(left, right):
                for (x, z, _), _ in left for (a, b, _), _ in right)
 
 
-def _rotate(n, wiring, operators, *, frame=None):
-    rules = [_decode(op) for op in operators]
+def _rotate(n, wiring, operators, *, frame=None, expand=False):
+    rules = [_decode(op, expand=expand) for op in operators]
     xs = [(1 << i, 0, 0) for i in range(n)]
     zs = [(0, 1 << i, 0) for i in range(n)]
     clock = [0] * n
@@ -105,7 +125,7 @@ def _rotate(n, wiring, operators, *, frame=None):
     log_error = 0.
     phase = 1.
     clifford = []
-    for a, b, index in wiring:
+    for first, second, index in wiring:
         steps, error, scalar = rules[index]
         if frame is not None:
             phase *= scalar
@@ -115,6 +135,10 @@ def _rotate(n, wiring, operators, *, frame=None):
         if log_error > _MAX_LOG_ERROR:
             raise _Unsupported("Cumulative operator error bound exceeds 0.01")
         for gate, power in steps:
+            a, b = first, second
+            if gate in ("CX_REVERSE", "D_SECOND"):
+                a, b = second, first
+                gate = "CX" if gate == "CX_REVERSE" else "D"
             if frame is not None:
                 if gate == "D":
                     # diag(1, exp(i t)) = exp(i t/2) exp(-i t Z/2).

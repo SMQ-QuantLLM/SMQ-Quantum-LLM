@@ -4,8 +4,8 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
-    "Neural estimates reuse compact maps of the learned gates when available. "
-    "Otherwise they run a separate calculation with up to 32 Schmidt values per bond."
+    "Neural estimates use Triple parity sums of learned gates. For wide sums, Triple may "
+    "project rotations onto Pauli operations. The accuracy of these estimates is unknown."
 )
 
 ZH_CN = {
@@ -53,7 +53,8 @@ ZH_CN = {
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     SAMPLING_TIP: (
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
-        "神经网络振幅估算会优先复用已学习量子门的紧凑映射。若无法复用，则单独计算，每个键最多保留 32 个施密特系数。"
+        "神经网络振幅估算使用 Triple 对已学习的量子门进行奇偶求和。求和规模过大时，"
+        "Triple 可能将旋转投影为泡利操作，此时估算的准确度未知。"
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",
@@ -227,12 +228,14 @@ ZH_CN = {
     "{} local distributions projected onto the probability simplex": "已将 {} 个局部分布投影到概率单纯形",
     "Estimating complex amplitudes with the neural network …": "正在使用神经网络估算复振幅…",
     "Neural estimates unavailable": "无法获得神经网络估算值",
-    "{:,} bond truncations at rank {}": "键截断 {:,} 次，秩上限为 {}",
-    "No bond truncation": "未发生键截断",
-    "Two-wire sites {}": "双量子比特张量数 {}",
+    "Triple projected {:,} of {:,} rotations · Amplitude accuracy unknown":
+        "Triple 投影了 {:,} 个旋转（共 {:,} 个）· 振幅准确度未知",
+    "Triple parity sum · Max per-register operator error bound {:.3g}":
+        "Triple 奇偶求和 · 各寄存器算符误差上界的最大值为 {:.3g}",
     "Computing Triple amplitudes for displayed states …": "正在使用 Triple 计算所显示量子态的振幅…",
     "Amplitudes unavailable": "无法获得振幅",
-    "Enable neural amplitude estimates for a separate calculation.": "可启用神经网络振幅估算来单独计算。",
+    "Enable neural amplitude estimates to try a bounded Triple parity sum.":
+        "启用神经网络振幅估算以尝试在工作空间限制内进行 Triple 奇偶求和。",
     "Absolute amplitudes": "绝对振幅",
     "Absolute amplitudes from fitted gates": "由拟合量子门计算的绝对振幅",
     "exact statevector skipped (n={} > 20)": "已跳过精确态矢量计算（n={} > 20）",

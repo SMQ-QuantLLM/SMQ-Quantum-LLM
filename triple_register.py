@@ -29,6 +29,7 @@ class TripleRegister(TensorRegister):
         self._readout_stream = None
         self._amp_stream = None
         self._amplitudes = None
+        self._neural_plan = None
         self._direct_field = False
         self._stream = GateStream()
 
@@ -54,6 +55,7 @@ class TripleRegister(TensorRegister):
         geometry = self._stream.compile(self.n, self.budget, direct_only=direct_only)
         if geometry is None:
             # No direct amplitude map. Keep the predicted gates for readout.
+            self.storage = self._stream.nbytes
             return
         self._check_workspace(self._stream.nbytes + geometry.nbytes)
         self.storage = geometry.nbytes
@@ -140,11 +142,31 @@ class TripleRegister(TensorRegister):
             self._moments = TripleMoments(field, moment_order, constraints=self._constraints)
         return self._moments
 
+    def neural_amplitude_plan(self, max_bond):
+        """Read only Triple parity plans. Never request a vertex-field sweep."""
+        from .triple_amplitudes import AmplitudePlan, AmplitudesUnavailable, compile_amplitudes
+
+        if self._neural_plan is not None and self._neural_plan[0] == max_bond:
+            return self._neural_plan[1]
+        if isinstance(self._amplitudes, AmplitudePlan):
+            return self._amplitudes
+        stream = self.predicted_stream
+        if stream is None:
+            raise AmplitudesUnavailable("Triple has no retained gate stream for this amplitude query.")
+        self._neural_plan = None
+        plan = compile_amplitudes(self.n, stream, self.budget - self.storage,
+                                  neural=True, max_bond=max_bond)
+        # Only standalone amplitude registers own a separate plan. Studio
+        # must leave the sampler's workspace and complete sums untouched.
+        if self.geometry is None:
+            self._neural_plan = max_bond, plan
+        return plan
+
     def triple_log_amplitudes(self, bits):
         """Bounded complex readout, independent of the sampled probabilities."""
         if isinstance(self.geometry, TetrahedralMap):
             return self.log_amplitudes(bits)
-        from .triple_amplitudes import AmplitudesUnavailable, UnsupportedFit, compile_amplitudes
+        from .triple_amplitudes import AmplitudePlan, AmplitudesUnavailable, UnsupportedFit, compile_amplitudes
 
         if self._amplitudes is None and not self._direct_field:
             stream = self._readout_stream or self._amp_stream
@@ -162,7 +184,9 @@ class TripleRegister(TensorRegister):
                     f"Estimated relative operator error bound {plan.error:.3g}.",
                     RuntimeWarning, stacklevel=3,
                 )
-            if self._amp_stream is not None:
+            # Only this plan also serves neural queries. Preserve the learned
+            # gates for the parity reader after other forms of readout.
+            if self._amp_stream is not None and isinstance(self._amplitudes, AmplitudePlan):
                 self.storage -= stream.nbytes
                 self._amp_stream = None
         if self._direct_field:
