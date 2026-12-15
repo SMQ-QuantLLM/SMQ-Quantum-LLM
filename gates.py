@@ -1,0 +1,395 @@
+"""Gate catalogue, circuit helpers, decomposition, and inverse-pair simplification."""
+
+from __future__ import annotations
+
+from collections import deque
+from itertools import islice
+import math
+import os
+from typing import Iterable, Sequence
+
+import numpy as np
+
+from SMQLLM.utils import default_device  # ensures sys.path is configured
+from smq_transformer import (
+    Instruction,
+    QuantumCircuit,
+    QuantumSimulator,
+    gate_1q,
+    gate_2q,
+)
+
+# name -> (number of qubits, number of continuous parameters)
+GATE_SPECS: dict[str, tuple[int, int]] = {
+    "ID": (1, 0), "H": (1, 0), "X": (1, 0), "Y": (1, 0), "Z": (1, 0),
+    "S": (1, 0), "SDG": (1, 0), "T": (1, 0), "TDG": (1, 0),
+    "SX": (1, 0), "SXDG": (1, 0),
+    "RX": (1, 1), "RY": (1, 1), "RZ": (1, 1), "P": (1, 1), "U": (1, 3),
+    "CX": (2, 0), "CY": (2, 0), "CZ": (2, 0), "CH": (2, 0),
+    "SWAP": (2, 0), "ISWAP": (2, 0),
+    "CP": (2, 1), "CRX": (2, 1), "CRY": (2, 1), "CRZ": (2, 1),
+    "RZZ": (2, 1), "RXX": (2, 1), "RYY": (2, 1),
+    "CCX": (3, 0), "CSWAP": (3, 0),
+}
+
+GATE_ALIASES = {
+    "CNOT": "CX", "I": "ID", "IDENTITY": "ID", "PHASE": "P", "U3": "U",
+    "TOFFOLI": "CCX", "FREDKIN": "CSWAP", "CPHASE": "CP",
+}
+
+
+def norm_gate_name(name: str) -> str:
+    n = str(name).strip().upper()
+    return GATE_ALIASES.get(n, n)
+
+
+def is_gate_instruction(ins) -> bool:
+    kind = getattr(ins, "kind", "")
+    kind = str(getattr(kind, "value", kind)).lower()
+    return "gate" in kind
+
+
+def circuit_num_qubits(qc) -> int:
+    for attr in ("num_qubits", "n_qubits", "nqubits", "n_q"):
+        v = getattr(qc, attr, None)
+        if isinstance(v, (int, np.integer)) and int(v) > 0:
+            return int(v)
+    q = getattr(qc, "qubits", None)
+    if q is not None and not callable(q):
+        try:
+            return len(q)
+        except TypeError:
+            pass
+    mx = -1
+    for ins in qc.instructions:
+        for x in ins.qubits:
+            mx = max(mx, int(x))
+    if mx < 0:
+        raise ValueError("cannot determine the number of qubits; pass n_qubits explicitly")
+    return mx + 1
+
+
+_CALL_STYLE: dict[str, str] = {}  # gate -> "params_first" | "qubits_first"
+
+
+def apply_gate(qc, name: str, qubits: Sequence[int], params: Sequence[float] = ()) -> None:
+    mname = "u3" if name == "U" else name.lower()
+    fn = getattr(qc, mname)
+    style = _CALL_STYLE.get(name, "params_first")
+    args = (*params, *qubits) if style == "params_first" else (*qubits, *params)
+    fn(*args)
+
+
+def probe_gates(names: Iterable[str] | None = None, verbose: bool = True) -> list[str]:
+    """Find which catalogue gates the installed QuantumCircuit/QuantumSimulator
+    supports, and whether parameters come before or after the qubit arguments."""
+    sim = QuantumSimulator()
+    ok: list[str] = []
+    bad: list[str] = []
+    for name in (list(names) if names is not None else list(GATE_SPECS)):
+        arity, npar = GATE_SPECS[name]
+        qubits = [2, 0, 1][:arity]
+        params = [0.37, -0.81, 1.23][:npar]
+        found = None
+        mname = "u3" if name == "U" else name.lower()
+        for style in ("params_first", "qubits_first"):
+            try:
+                qc = QuantumCircuit(3, 3)
+                args = (*params, *qubits) if style == "params_first" else (*qubits, *params)
+                getattr(qc, mname)(*args)
+                gates = [i for i in qc.instructions if is_gate_instruction(i)]
+                if not gates:
+                    continue
+                if len(gates) == 1:
+                    if norm_gate_name(gates[0].name) != name:
+                        continue
+                    g = gates[0]
+                    gp = [float(p) for p in (getattr(g, "params", None) or ())]
+                    if sorted(int(q) for q in g.qubits) != sorted(qubits):
+                        continue
+                    if npar and (len(gp) != npar or not np.allclose(gp, params, atol=1e-6)):
+                        continue
+                reg = sim.run(qc, shots=0).register
+                reg.statevector()
+                found = style
+                break
+            except Exception:
+                continue
+        if found is None:
+            bad.append(name)
+        else:
+            _CALL_STYLE[name] = found
+            ok.append(name)
+    if verbose:
+        print(f"gate probe: {len(ok)} usable gates: {' '.join(ok)}")
+        if bad:
+            print(f"gate probe: unsupported by this simulator (skipped in random corpus): {' '.join(bad)}")
+    if not ok:
+        raise RuntimeError("no gate in the catalogue could be built/run with smq_transformer")
+    return ok
+
+
+def gate_unitary_vec(name: str, params: Sequence[float] = ()) -> np.ndarray:
+    """Return a 32-float vector encoding the exact 1q (2x2) or 2q (4x4) unitary matrix (real, imag)."""
+    up = norm_gate_name(name)
+    if up == "ID":
+        up = "I"
+    elif up == "U":
+        up = "U3"
+    ar = GATE_SPECS.get(norm_gate_name(name), (1, 0))[0]
+    p = tuple(float(x) for x in params)
+    vec = np.zeros(32, dtype=np.float32)
+    if ar == 1:
+        u = gate_1q(up, p).detach().cpu().numpy().reshape(-1)  # 4 complex entries
+        vec[:4] = u.real.astype(np.float32)
+        vec[4:8] = u.imag.astype(np.float32)
+    elif ar == 2:
+        u = gate_2q(up, p).detach().cpu().numpy().reshape(-1)  # 16 complex entries
+        vec[:16] = u.real.astype(np.float32)
+        vec[16:32] = u.imag.astype(np.float32)
+    return vec
+
+
+def extract_gate_ops_ccx(c1: int, c2: int, t: int) -> list[tuple[str, tuple[int, ...], tuple[float, ...]]]:
+    return [
+        ("H", (t,), ()), ("CX", (c2, t), ()), ("TDG", (t,), ()), ("CX", (c1, t), ()),
+        ("T", (t,), ()), ("CX", (c2, t), ()), ("TDG", (t,), ()), ("CX", (c1, t), ()),
+        ("T", (c2,), ()), ("T", (t,), ()), ("H", (t,), ()), ("CX", (c1, c2), ()),
+        ("T", (c1,), ()), ("TDG", (c2,), ()), ("CX", (c1, c2), ()),
+    ]
+
+
+def iter_gate_ops(circuit, n_qubits: int):
+    """Yield primitive 1q/2q gate operations lazily, in execution order.
+
+    Unlike ``extract_gate_ops`` this never materializes the full op list, so a
+    lazy QASM instruction stream can be encoded and evolved gate-by-gate.
+    """
+    for ins in circuit.instructions:
+        if not is_gate_instruction(ins):
+            continue
+        name = norm_gate_name(ins.name)
+        qs = tuple(int(q) for q in ins.qubits)
+        for q in qs:
+            if not 0 <= q < n_qubits:
+                raise ValueError(f"gate {name} acts on qubit {q}, outside 0..{n_qubits - 1}")
+        ps = tuple(float(p) for p in (getattr(ins, "params", None) or ()))
+        if len(qs) == 3 and name == "CCX":
+            c1, c2, t = qs
+            yield from extract_gate_ops_ccx(c1, c2, t)
+        elif len(qs) == 3 and name == "CSWAP":
+            c, q1, q2 = qs
+            yield ("CX", (q2, q1), ())
+            yield from extract_gate_ops_ccx(c, q1, q2)
+            yield ("CX", (q2, q1), ())
+        else:
+            yield (name, qs, ps)
+
+
+def extract_gate_ops(circuit, n_qubits: int) -> list[tuple[str, tuple[int, ...], tuple[float, ...]]]:
+    """Extract primitive 1q/2q gate operations in execution order."""
+    return list(iter_gate_ops(circuit, n_qubits))
+
+
+def count_gate_ops(circuit) -> int:
+    """Number of primitive 1q/2q ops produced by ``iter_gate_ops`` without expanding them."""
+    pc = getattr(circuit, "primitive_count", None)
+    if pc is not None:
+        return int(pc)
+    total = 0
+    for ins in circuit.instructions:
+        if not is_gate_instruction(ins):
+            continue
+        name = norm_gate_name(ins.name)
+        if name == "CCX":
+            total += 15
+        elif name == "CSWAP":
+            total += 17
+        else:
+            total += 1
+    return total
+
+
+# ---------------------------------------------------------------------------
+# Inverse-pair gate simplification
+# ---------------------------------------------------------------------------
+
+_SELF_INV_1Q = {"H", "X", "Y", "Z", "ID"}
+_INV_PAIR_1Q = {"S": "SDG", "SDG": "S", "T": "TDG", "TDG": "T", "SX": "SXDG", "SXDG": "SX"}
+_ROT_1Q = {"RX", "RY", "RZ", "P"}
+_SELF_INV_2Q = {"CX", "CY", "CZ", "SWAP"}
+_ROT_2Q = {"CP", "CRZ", "CRX", "CRY", "RZZ", "RXX", "RYY"}
+
+
+def _angles_negate(a: float, b: float) -> bool:
+    s = (float(a) + float(b)) % (2.0 * math.pi)
+    return min(s, 2.0 * math.pi - s) < 1e-9
+
+
+def _is_inverse_gate(prev, cur) -> bool:
+    pname, pqs, pps = prev
+    cname, cqs, cps = cur
+    if tuple(pqs) != tuple(cqs):
+        return False
+    if len(pqs) == 1:
+        if pname in _SELF_INV_1Q:
+            return cname == pname
+        if pname in _INV_PAIR_1Q:
+            return cname == _INV_PAIR_1Q[pname]
+        if pname in _ROT_1Q:
+            return cname == pname and len(pps) == 1 and len(cps) == 1 and _angles_negate(pps[0], cps[0])
+        if pname == "U":
+            return (
+                cname == "U" and len(pps) == 3 and len(cps) == 3
+                and _angles_negate(pps[0], cps[0])
+                and _angles_negate(pps[1], cps[2])
+                and _angles_negate(pps[2], cps[1])
+            )
+        return False
+    if pname in _SELF_INV_2Q:
+        return cname == pname
+    if pname in _ROT_2Q:
+        return cname == pname and len(pps) == 1 and len(cps) == 1 and _angles_negate(pps[0], cps[0])
+    return False
+
+
+def _simplify_push(out: list, op) -> bool:
+    """Apply one cancellation step of ``simplify_gate_ops`` to the running list."""
+    name, qs, ps = op
+    cur = (name, tuple(qs), tuple(ps))
+    qset = set(cur[1])
+    j = len(out) - 1
+    cancelled = False
+    while j >= 0:
+        prev = out[j]
+        if qset.isdisjoint(prev[1]):
+            j -= 1
+            continue
+        if _is_inverse_gate(prev, cur):
+            out.pop(j)
+            cancelled = True
+        break
+    if not cancelled:
+        out.append(cur)
+    return cancelled
+
+
+def simplify_gate_ops(ops):
+    out = []
+    for op in _phase_blocks(ops):
+        _simplify_push(out, op)
+    return [item for op in out for item in _expand_block(op)]
+
+
+STREAM_SIMPLIFY_WINDOW = int(os.environ.get("SMQ_STREAM_SIMPLIFY_WINDOW", "16384"))
+
+
+class _StreamingSimplifier:
+    """Incremental ``simplify_gate_ops`` with a bounded look-back window."""
+
+    __slots__ = ("window", "slots", "alive", "per_q", "next_slot")
+
+    def __init__(self, window: int = STREAM_SIMPLIFY_WINDOW) -> None:
+        self.window = int(window)
+        self.slots: dict[int, tuple] = {}
+        self.alive: dict[int, None] = {}
+        self.per_q: dict[int, list[int]] = {}
+        self.next_slot = 0
+
+    def _clean(self, q: int) -> list[int]:
+        st = self.per_q.get(q)
+        if st:
+            alive = self.alive
+            while st and st[-1] not in alive:
+                st.pop()
+        return st or []
+
+    def push(self, op) -> list:
+        name, qs, ps = op
+        cur = (name, tuple(qs), tuple(ps))
+        qset = cur[1]
+        cand = -1
+        for q in qset:
+            st = self._clean(int(q))
+            if st and st[-1] > cand:
+                cand = st[-1]
+        if cand >= 0 and _is_inverse_gate(self.slots[cand], cur):
+            del self.alive[cand]
+            del self.slots[cand]
+        else:
+            sid = self.next_slot
+            self.next_slot += 1
+            self.slots[sid] = cur
+            self.alive[sid] = None
+            for q in qset:
+                self.per_q.setdefault(int(q), []).append(sid)
+        emit: list = []
+        if self.window > 0:
+            alive = self.alive
+            while len(alive) > self.window:
+                oldest = next(iter(alive))
+                emit.append(self.slots.pop(oldest))
+                del alive[oldest]
+            if self.next_slot > 1024 and self.next_slot % 4096 == 0:
+                self._compact()
+        return emit
+
+    def _compact(self) -> None:
+        alive = self.alive
+        slots = self.slots
+        per_q: dict[int, list[int]] = {}
+        for sid in alive:
+            for q in slots[sid][1]:
+                per_q.setdefault(int(q), []).append(sid)
+        self.per_q = per_q
+
+    def flush(self) -> list:
+        out = [self.slots[sid] for sid in self.alive]
+        self.slots.clear()
+        self.alive.clear()
+        for st in self.per_q.values():
+            st.clear()
+        self.per_q.clear()
+        return out
+
+
+def iter_simplified_ops(ops, window: int = STREAM_SIMPLIFY_WINDOW):
+    """Cancel inverses without dismantling complete Toffoli phase blocks."""
+    simplifier = _StreamingSimplifier(window)
+    for op in _phase_blocks(ops):
+        for item in simplifier.push(op):
+            yield from _expand_block(item)
+    for item in simplifier.flush():
+        yield from _expand_block(item)
+
+
+def _expand_block(item):
+    if item[0] == "_PHASE_BLOCK":
+        yield from item[2]
+    else:
+        yield item
+
+
+def _phase_blocks(ops):
+    """Protect both CCX and H CCX H using at most 17 primitive lookahead slots."""
+    source = iter(ops)
+    pending = deque(islice(source, 17))
+    while pending:
+        if pending[0][0] == "H" and len(pending) >= 15:
+            for j in (1, 0):
+                if (len(pending) < 15 + 2*j or pending[j + 1][0] != "CX"
+                        or pending[j + 3][0] != "CX"):
+                    continue
+                t = pending[0][1][0]
+                wires = (pending[j + 3][1][0], pending[j + 1][1][0], t)
+                body = extract_gate_ops_ccx(*wires)
+                if j:
+                    body = [pending[0], *body, pending[0]]
+                if all(a == b for a, b in zip(body, pending)):
+                    yield "_PHASE_BLOCK", wires, tuple(pending.popleft() for _ in body)
+                    break
+            else:
+                yield pending.popleft()
+        else:
+            yield pending.popleft()
+        pending.extend(islice(source, 17 - len(pending)))

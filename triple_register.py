@@ -1,0 +1,171 @@
+"""Triple inference register for learned one- and two-wire operators."""
+
+from __future__ import annotations
+
+import os
+import warnings
+import torch
+
+from SMQLLM import triple_parity
+from SMQLLM.tensor_register import TensorRegister
+from SMQLLM.tetrahedron import GateStream, TetrahedralMap
+
+
+class TripleRegister(TensorRegister):
+    """Keep the learned field separate from the optional fitted readouts."""
+
+    def __init__(self, order, device):
+        self.order = list(order)
+        self.n = len(order)
+        self.device = device
+        self.budget = int(os.environ.get("SMQ_TENSOR_MB", "5120")) << 20
+        self.storage = 0
+        self.pair_updates = 0
+        self.geometry = None
+        self._moments = None
+        self._parity = None
+        self._constraints = {}
+        self.parity_info = None
+        self._readout_stream = None
+        self._amp_stream = None
+        self._amplitudes = None
+        self._stream = GateStream()
+
+    def apply(self, qubits, u1, u2, *, last):
+        def ops(pred, d):
+            re, im = pred[0].detach().to("cpu", torch.float64).chunk(2, -1)
+            return torch.complex(re, im).reshape(-1, d, d)
+
+        one, two = ops(u1, 2), ops(u2, 4)
+        for k, (a, b) in enumerate(qubits[0].detach().cpu().tolist()):
+            if a < 0:
+                continue
+            if b < 0 or a == b:
+                self._stream.append(a, -1, one[k])
+            else:
+                self._stream.append(a, b, two[k])
+                self.pair_updates += 1
+        self._check_workspace(self._stream.nbytes)
+
+    def finish(self):
+        if self.geometry is not None:
+            return
+        geometry = self._stream.compile(self.n, self.budget)
+        self._check_workspace(self._stream.nbytes + geometry.nbytes)
+        self.storage = geometry.nbytes
+        self.geometry = geometry
+        # A vertex field folds adjacent local gates into its tensors. Keep
+        # the interned primitives for one lazy readout attempt on such fields.
+        if geometry.plan is None and getattr(geometry, "parities", None) is None:
+            available = self.budget - self.storage - self._stream.nbytes
+            if triple_parity.stream_workspace(self.n, self._stream) <= available:
+                self._readout_stream = self._stream
+                self.storage += self._stream.nbytes
+            else:
+                self.parity_info = {"reason": "Global parity masks exceed the workspace"}
+        self._stream = None
+
+    @property
+    def readout_batch(self):
+        if self.geometry.plan is None:
+            return self.geometry.readout_batch
+        return max(1, (self.budget - self.storage) // (128 * self.n))
+
+    def sampling_view(self, moment_order=None):
+        """Optionally cache a bounded approximation just for measurement shots."""
+        if moment_order is None:
+            return self
+        if moment_order < 2:
+            raise ValueError("The Triple moment order must be at least two")
+        field = self.geometry
+        if isinstance(field, TetrahedralMap):
+            if field.plan is not None or field.parities is not None:
+                return self
+            # An unbounded parity elimination would delegate to this field.
+            field = field.joint
+        if self._readout_stream is not None:
+            # A previous amplitude query must not reduce the shot workspace.
+            if self._amplitudes is not None:
+                self.storage -= self._amplitudes.nbytes
+                self._amplitudes = None
+            self._parity, self.parity_info = triple_parity.stream_readout(
+                self.n, self._readout_stream, self.budget - self.storage
+            )
+            # The real-valued shot plan cannot supply complex phases.
+            self._amp_stream = self._readout_stream
+            self._readout_stream = None
+            self._constraints = self.parity_info.pop("constraints", {})
+            self.storage += triple_parity.constraint_bytes(self._constraints)
+            if self._parity is not None:
+                self.storage += self._parity.nbytes
+        if self._parity is not None:
+            error = self.parity_info["relative_operator_error_bound"]
+            method = ("coherent parity readout" if "interference_directions" in self.parity_info
+                      else "global parity readout")
+            warnings.warn(
+                f"Approximate Triple sampling with {method}. "
+                f"Estimated relative operator error bound {error:.3g} before neural readout. "
+                "Full-distribution fidelity is unknown.",
+                RuntimeWarning, stacklevel=3,
+            )
+            return self._parity
+
+        from SMQLLM.triple_moments import TripleMoments
+
+        reason = self.parity_info["reason"]
+        if self._constraints:
+            count = len(self._constraints)
+            parity_note = (f"Retained {count} global parity check{'s' if count != 1 else ''}. "
+                           "Estimated relative operator error bound "
+                           f"{self.parity_info['relative_operator_error_bound']:.3g} before neural readout.")
+        else:
+            parity_note = "No global parity checks retained."
+        warnings.warn(
+            f"Approximate Triple sampling with order {moment_order} moments. "
+            f"{reason}. {parity_note} "
+            "Correlations outside the retained neighborhoods are approximated. "
+            "Full-distribution fidelity is unknown.",
+            RuntimeWarning, stacklevel=3,
+        )
+        if self._moments is None or self._moments.order != moment_order:
+            self._moments = TripleMoments(field, moment_order, constraints=self._constraints)
+        return self._moments
+
+    def triple_log_amplitudes(self, bits):
+        """Bounded complex readout, independent of the sampled probabilities."""
+        if isinstance(self.geometry, TetrahedralMap):
+            return self.log_amplitudes(bits)
+        from SMQLLM.triple_amplitudes import AmplitudesUnavailable, compile_amplitudes
+
+        if self._amplitudes is None:
+            stream = self._readout_stream or self._amp_stream
+            if stream is None:
+                raise AmplitudesUnavailable(self.parity_info["reason"])
+            plan = compile_amplitudes(self.n, stream, self.budget - self.storage)
+            self._amplitudes = plan
+            self.storage += plan.nbytes
+            if self._amp_stream is not None:
+                self.storage -= stream.nbytes
+                self._amp_stream = None
+            warnings.warn(
+                "Triple amplitudes use fitted operators. "
+                f"Estimated relative operator error bound {plan.error:.3g}.",
+                RuntimeWarning, stacklevel=3,
+            )
+        return self._amplitudes.log_amplitudes(bits)
+
+    def log_amplitudes(self, bits):
+        if not isinstance(self.geometry, TetrahedralMap):
+            return self.geometry.log_amplitudes(bits)
+        size = self.n * 64 + 64
+        self._check_workspace(size)
+        batch = (self.budget - self.storage) // size
+        mag, phase = zip(*(self.geometry.log_amplitudes(rows) for rows in bits.split(batch)))
+        return torch.cat(mag), torch.cat(phase)
+
+    def conditionals(self, bits):
+        self._check_workspace(64 * (self.n + len(bits)))
+        yield from self.geometry.conditionals(bits)
+
+    def observables(self):
+        return self.geometry.observables(self.device)
