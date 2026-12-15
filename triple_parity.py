@@ -413,6 +413,49 @@ def stream_workspace(n, stream):
     return n * (10 * mask + 256) + 2 * gates * (2 * mask + 32)
 
 
+def _paired_measurement(n, stream, available):
+    """Recover product probabilities when all internal CZ signs close in pairs."""
+    from .triple_blocks import _project_pairs
+    from .triple_correction import _sign_ops, _split_output
+
+    # The first closable pair must be consecutive on both wires. Skip the
+    # expanded fit for forward circuits that never revisit such a pair.
+    last = [-1] * n
+    for i in range(0, len(stream.wiring), 3):
+        a, b = stream.wiring[i:i + 2]
+        if b < 0:
+            continue
+        if last[a] == b and last[b] == a:
+            break
+        last[a], last[b] = b, a
+    else:
+        return None
+
+    fitted = _sign_ops(None, n, stream, available)
+    if fitted is None:
+        return None
+    ops, error, _, _ = fitted
+    # Output CZs and the global phase cannot change measurement probabilities.
+    internal, _, _ = _split_output(ops)
+    paired = _project_pairs(n, internal)
+    if paired is None:
+        return None
+    remaining, _, pairs, bound = paired
+    if any(b >= 0 for _, b, _ in remaining) or error + bound > expm1(_MAX_LOG_ERROR):
+        return None
+
+    # Each remaining matrix acts on |0>. Retain both outcomes, including
+    # biased superpositions. The amplitude reader keeps the original stream.
+    source = np.empty((n, 2))
+    for q, _, matrix in remaining:
+        source[q] = abs(matrix[:, 0])
+    source /= np.linalg.norm(source, axis=1, keepdims=True)
+    geometry = TetrahedralMap(n, source)
+    geometry.finish()
+    return geometry, dict(projected_cz_pairs=pairs, largest_support=1,
+                          relative_operator_error_bound=error + bound)
+
+
 def stream_readout(n, stream, available):
     """Build a shot plan from the reserved gate stream."""
     wires = iter(stream.wiring)
@@ -420,6 +463,10 @@ def stream_readout(n, stream, available):
         n, zip(wires, wires, wires, strict=True), (op.numpy() for op in stream.operators),
         available=available,
     )
+    if geometry is None and not info.get("constraints"):
+        paired = _paired_measurement(n, stream, available)
+        if paired is not None:
+            geometry, info = paired
     if not isinstance(geometry, TetrahedralMap):
         return geometry, info
     # The neural sampler expands each prefix dependency to a wire index.

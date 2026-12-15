@@ -429,9 +429,8 @@ class CoherentSigns:
         return tuple(torch.as_tensor(np.concatenate(x), device=bits.device) for x in (logs, phases))
 
 
-@torch.no_grad()
-def coherent_signs(head, n, stream, available, *, block_work=None, phase_basis=False, projection_work=None):
-    """Build a sign sum from the local matrices, optionally allowing link projection."""
+def _sign_ops(head, n, stream, available):
+    """Fit the same elementary mixers and CZ signs for shots and amplitudes."""
     # Charge the gate records and the small local factors separately
     # from the large, short-lived sign messages.
     if available <= 512 * (len(stream.wiring) // 3 + n):
@@ -456,8 +455,21 @@ def coherent_signs(head, n, stream, available, *, block_work=None, phase_basis=F
         reserve = 512 * (len(ops) + n)
         if available <= reserve:
             return None
+        return ops, expm1(error), local is not None, reserve
+    except _Unsupported:
+        return None
+
+
+@torch.no_grad()
+def coherent_signs(head, n, stream, available, *, block_work=None, phase_basis=False, projection_work=None):
+    """Build a sign sum from the local matrices, optionally allowing link projection."""
+    fitted = _sign_ops(head, n, stream, available)
+    if fitted is None:
+        return None
+    ops, error, learned, reserve = fitted
+    try:
         if block_work is None:
-            plan = CoherentSigns(_field(n, ops), available - reserve, local is not None)
+            plan = CoherentSigns(_field(n, ops), available - reserve, learned)
         else:
             from .triple_blocks import _resolve_links, compile_blocks
 
@@ -472,9 +484,9 @@ def coherent_signs(head, n, stream, available, *, block_work=None, phase_basis=F
             if phase_basis:
                 plan.resolved_crossings, plan.resolution_bound = count, bound
                 plan.projection_cycles = cycles
-            plan.learned = local is not None
+            plan.learned = learned
         plan.workspace_bytes += reserve
-        plan.error = expm1(error)
+        plan.error = error
         return plan
     except (_Unsupported, _TooWide):
         return None
