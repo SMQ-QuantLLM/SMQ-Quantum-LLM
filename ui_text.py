@@ -234,6 +234,8 @@ ZH_CN = {
         "Triple 投影了 {:,} 个旋转（共 {:,} 个）· 振幅准确度未知",
     "Triple parity sum · Max per-register operator error bound {:.3g}":
         "Triple 奇偶求和 · 各寄存器算符误差上界的最大值为 {:.3g}",
+    "Triple regrouping · Additional rounding error ≤ {:.3g}":
+        "Triple 旋转重组 · 额外舍入误差 ≤ {:.3g}",
     "Computing Triple amplitudes for displayed states …": "正在使用 Triple 计算所显示量子态的振幅…",
     "Amplitudes unavailable": "无法获得振幅",
     "Enable neural amplitude estimates to try a bounded Triple parity sum.":

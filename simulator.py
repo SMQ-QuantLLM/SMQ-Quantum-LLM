@@ -213,8 +213,9 @@ class LLMQuantumSimulator:
         """Evaluate learned gates with Triple, preserving absolute complex phase.
 
         Use a direct map or a coherent parity sum. For sums that exceed the
-        workspace, max_bond bounds extra parity assignments in the estimate.
-        None disables projection. Correction checkpoints can replace a projected
+        workspace, regroup commuting rotations before limiting extra parity
+        assignments with max_bond. None disables both near-integer rounding
+        and projection. Correction checkpoints can replace a projected
         plan with learned sign responses. pair_wires is accepted for compatibility.
         """
         info = {"max_bond": max_bond, "truncations": 0, "paired_sites": 0, "method": "triple"}
@@ -257,6 +258,8 @@ class LLMQuantumSimulator:
                     continue
             readers.append((wires, plan))
             info["fit_error"] = max(info.get("fit_error", 0.), plan.error)
+            if getattr(plan, "regroup_error_bound", 0.):
+                info["regroup_error_bound"] = info.get("regroup_error_bound", 0.) + plan.regroup_error_bound
             if getattr(plan, "projected_rotations", 0):
                 info["projected_rotations"] = info.get("projected_rotations", 0) + plan.projected_rotations
                 info["total_rotations"] = info.get("total_rotations", 0) + plan.total_rotations
@@ -267,8 +270,11 @@ class LLMQuantumSimulator:
             warnings.warn("Triple used learned sign corrections. Amplitude accuracy is unknown.",
                           RuntimeWarning, stacklevel=2)
         elif not return_info and "fit_error" in info:
+            extra = (f" Additional rounding error bound from regrouping "
+                     f"{info['regroup_error_bound']:.3g}." if "regroup_error_bound" in info else "")
             warnings.warn("Triple amplitudes use fitted operators. Estimated maximum per-register "
-                          f"relative operator error bound {info['fit_error']:.3g}.", RuntimeWarning, stacklevel=2)
+                          f"relative operator error bound {info['fit_error']:.3g}.{extra}",
+                          RuntimeWarning, stacklevel=2)
 
         result = {}
         chunk = min(512, max(1, (1 << 14) // n))

@@ -504,6 +504,9 @@ class _StudioJobs:
                                                        info["amplitude_error_bound"]))
                             else:
                                 details.append("Triple direct amplitudes from learned gates")
+                            if "regroup_error_bound" in info:
+                                details.append(Message("Triple regrouping · Additional rounding error ≤ {:.3g}",
+                                                       info["regroup_error_bound"]))
                             notes[:0] = details
                     else:
                         self.q.put(("status", "Computing Triple amplitudes for displayed states …"))

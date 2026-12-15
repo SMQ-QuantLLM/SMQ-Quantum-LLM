@@ -13,7 +13,7 @@ import torch
 
 from .tetrahedron import _bits
 from .triple_interference import _indices, _schedule, _TooWide, _xor
-from .triple_parity import _mul, _pivots, _rotate, _signed_groups, _Unsupported, stream_workspace
+from .triple_parity import _commute, _mul, _pivots, _rotate, _signed_groups, _Unsupported, stream_workspace
 from .vertex_field import _min_degree
 
 
@@ -136,6 +136,63 @@ def _anchor(n, gates):
                 free |= mask
     reference = sum((row & 1) << i for i, row in enumerate(signs))
     return reference, q.phase / abs(q.phase)
+
+
+def _regroup(packets, *, allow_rounding):
+    """Bring cancelling rotations together across the original wire clocks."""
+    layers, masks = [], []
+    for item in chain.from_iterable(packets):
+        (x, z, _), _ = item
+        i = len(layers)
+        while i:
+            # A rotation may cross a layer only if it commutes with every
+            # member. Disjoint masks avoid scanning large independent layers.
+            a, b = masks[i - 1]
+            if ((x & b) or (z & a)) and not _commute(layers[i - 1], (item,)):
+                break
+            i -= 1
+        if i == len(layers):
+            layers.append([])
+            masks.append((0, 0))
+        layers[i].append(item)
+        a, b = masks[i]
+        masks[i] = a | x, b | z
+
+    if not allow_rounding:
+        return layers, 0.
+
+    word, error = 0, 0.
+    for i, layer in enumerate(layers):
+        # On a basis word, equal flips differ only by a sign. Keep the
+        # first axis as the sign reference, including its Pauli phase.
+        axes = {0: (0, 0, 0)}
+        for axis, _ in layer:
+            axes.setdefault(axis[0], axis)
+        merged = []
+        change, flips = 0., 0
+        deterministic = True
+        for x, angle in _signed_groups(layer, word).items():
+            if x:
+                nearest = round(angle)
+                delta = abs(angle - nearest)
+                if delta <= 1e-6:
+                    # A change of d half turns perturbs a unit vector by
+                    # at most pi*d/2. Charge the sum across all layers.
+                    change += pi * delta / 2
+                    angle = nearest
+                    if nearest & 1:
+                        flips ^= x
+                else:
+                    deterministic = False
+            merged.append((axes[x], angle))
+        if error + change > 1e-4:
+            break
+        layers[i] = merged
+        error += change
+        if not deterministic:
+            break  # Later layers act on a superposition.
+        word ^= flips
+    return layers, error
 
 
 def _reduce(packets):
@@ -491,6 +548,26 @@ class AmplitudePlan:
                 torch.tensor(phases, device=bits.device, dtype=torch.complex128))
 
 
+def _regrouped_plan(zs, packets, available, frame, max_bond):
+    """Retry both coherent sums after regrouping, then project if permitted."""
+    layers, bound = _regroup(packets, allow_rounding=max_bond is not None)
+    for fold in (False, True):
+        try:
+            plan = AmplitudePlan(zs, layers, available=available, fold=fold, **frame)
+            break
+        except _TooWide:
+            continue
+    else:
+        if max_bond is None:
+            raise AmplitudesUnavailable("Triple parity sum exceeds the workspace")
+        try:
+            plan = AmplitudePlan(zs, layers, available=available, assignments=max_bond, **frame)
+        except _TooWide as exc:
+            raise AmplitudesUnavailable("Triple parity estimate exceeds the workspace") from exc
+    plan.regroup_error_bound = bound
+    return plan
+
+
 def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None):
     frame = {}
     wires = iter(stream.wiring)
@@ -513,12 +590,7 @@ def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None):
             try:
                 plan = AmplitudePlan(zs, packets, available=available, fold=True, **frame)
             except _TooWide:
-                if max_bond is None:
-                    raise AmplitudesUnavailable("Triple parity sum exceeds the workspace") from exc
-                try:
-                    plan = AmplitudePlan(zs, packets, available=available, assignments=max_bond, **frame)
-                except _TooWide:
-                    raise AmplitudesUnavailable("Triple parity estimate exceeds the workspace") from exc
+                plan = _regrouped_plan(zs, packets, available, frame, max_bond)
             plan.error = error
             return plan
         # A wide Pauli table can have a small spatial boundary. Keep the
