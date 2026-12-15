@@ -58,6 +58,7 @@ ZH_CN = {
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",
+    "Triple summed all signs in wire groups": "Triple 已按量子比特分组完成全部符号求和",
     "Stop amplitude sum": "停止振幅求和",
     "Stopping complex sum…": "正在停止复数求和…",
     "Complex sum in progress": "正在进行复数求和",

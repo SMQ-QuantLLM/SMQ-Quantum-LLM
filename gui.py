@@ -494,7 +494,8 @@ class _StudioJobs:
                                 # full complex sum is pending. Never use shot frequencies.
                                 if views:
                                     try:
-                                        res["magnitude_estimates"] = _triple_magnitude_estimates(sim.model, state, words)
+                                        res["magnitude_estimates"] = _triple_magnitude_estimates(
+                                            sim.model, state, words, sampler_only=True)
                                     except (TensorBudgetExceeded, FloatingPointError, RuntimeError) as exc:
                                         # A failed preview must not suppress the complex sum.
                                         notes.append(Message("Magnitude preview unavailable. {}", str(exc)))
@@ -529,6 +530,8 @@ class _StudioJobs:
                                 notes.pop(0)
                             res["neural_info"] = info
                             details = ["Neural amplitude estimates"]
+                            if info.get("block_readout"):
+                                details.append("Triple summed all signs in wire groups")
                             if info.get("sign_passes", 0) > 1:
                                 details.append(Message("Triple streamed {:,} sign passes", info["sign_passes"]))
                             if "correction_width" in info:

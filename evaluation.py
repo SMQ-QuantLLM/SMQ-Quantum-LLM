@@ -466,20 +466,28 @@ class _GeometrySampler:
 
 
 @torch.no_grad()
-def _triple_magnitude_estimates(model, state, words):
-    """Score words at unit temperature using the already compiled shot readouts.
+def _triple_magnitude_estimates(model, state, words, *, sampler_only=False):
+    """Prefer a complete block sum when it fits the cost of a preview.
 
-    The square root of the autoregressive probability gives a magnitude
-    estimate. The shot model carries no information about complex phase.
+    While a wider sign sum is already running, Studio requests only the
+    unit-temperature sampler estimate. It carries no complex phase.
     """
+    from .triple_correction import preview_plan
+
+    if not words:
+        return {}
     parts = list(register_states(state))
     n = len(words[0])
     chunk = max(1, (1 << 14) // n)
     views = []
     for wires, local in parts:
         h, reg = local[:2]
+        reader = None if sampler_only else preview_plan(model, reg)
+        if reader is not None:
+            views.append((wires, h, None, reader))
+            continue
         view = reg._moments or reg._parity or reg
-        views.append((wires, h, view))
+        views.append((wires, h, view, None))
         chunk = min(chunk, view.readout_batch)
 
     estimates = {}
@@ -488,8 +496,12 @@ def _triple_magnitude_estimates(model, state, words):
         raw = np.frombuffer("".join(group).encode("ascii"), dtype=np.uint8)
         bits = torch.from_numpy((raw - 48).reshape(-1, n)).to(parts[0][1][0].device, torch.long)
         log_prob = torch.zeros(len(group), device=bits.device, dtype=torch.float64)
-        for wires, h, view in views:
+        for wires, h, view, reader in views:
             block = bits[:, wires]
+            if reader is not None:
+                logmag, _ = reader.log_amplitudes(block)
+                log_prob += 2 * logmag
+                continue
             history = torch.stack(list(view.conditionals(block)), dim=1)
             forbidden = torch.isneginf(history)
             history = history.masked_fill(forbidden, np.log(1e-12))
