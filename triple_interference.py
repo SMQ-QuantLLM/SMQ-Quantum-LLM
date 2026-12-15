@@ -308,7 +308,8 @@ def interference_readout(zs, packets, word, constraints, available, info):
         best = code, stored, peak, carry
         limit = stored + peak - 1
     if best is None:
-        return None
+        from .triple_born import folded_readout
+        return folded_readout(zs, rotations, word, constraints, available - reserve, info, hidden)
     code, stored, peak, carry = best
     steps = _compile(weights, code, hidden, outputs, carry)
     info.update(interference_directions=hidden, carried_directions=carry, output_directions=len(outputs),

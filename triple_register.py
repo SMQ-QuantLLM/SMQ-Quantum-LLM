@@ -82,11 +82,11 @@ class TripleRegister(TensorRegister):
             return self.geometry.readout_batch
         return max(1, (self.budget - self.storage) // (128 * self.n))
 
-    def sampling_view(self, moment_order=None):
-        """Optionally cache a bounded approximation just for measurement shots."""
-        if moment_order is None:
+    def sampling_view(self, moment_order=None, *, coherent=False):
+        """Try global readout before either local moments or a full sign sum."""
+        if moment_order is None and not coherent:
             return self
-        if moment_order < 2:
+        if moment_order is not None and moment_order < 2:
             raise ValueError("The Triple moment order must be at least two")
         field = self.geometry
         if isinstance(field, TetrahedralMap):
@@ -121,9 +121,19 @@ class TripleRegister(TensorRegister):
             )
             return self._parity
 
+        reason = self.parity_info["reason"]
+        if coherent:
+            # The direct Triple field streams sign assignments if its paired
+            # tables do not fit. Never use an earlier cached moment view here.
+            warnings.warn(
+                f"{reason}. Using Triple's full sign sum for sampling. "
+                "Streaming sign assignments can take exponential time.",
+                RuntimeWarning, stacklevel=3,
+            )
+            return self
+
         from .triple_moments import TripleMoments
 
-        reason = self.parity_info["reason"]
         if self._constraints:
             count = len(self._constraints)
             parity_note = (f"Retained {count} global parity check{'s' if count != 1 else ''}. "

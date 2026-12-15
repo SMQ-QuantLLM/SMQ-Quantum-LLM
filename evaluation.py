@@ -538,6 +538,7 @@ def _sample_counts_from_state(
     state=None,
     batch: int = 1024,
     triple_moments: int | None = None,
+    triple_coherent: bool = False,
 ) -> dict[str, int]:
     """Sample in wire order, using geometric parity constraints where available."""
     temp = max(temperature, 1e-6)
@@ -551,15 +552,16 @@ def _sample_counts_from_state(
     for _, local in register_states(state):
         if isinstance(local[1], TensorRegister):
             readout = local[1]
-            if triple_moments is not None:
+            use_triple = triple_moments is not None or triple_coherent
+            if use_triple:
                 if model.training or local[0].dtype != torch.float32:
-                    raise ValueError("Triple moment sampling requires float32 inference")
-                readout = local[1].sampling_view(triple_moments)
+                    raise ValueError("Triple sampling requires float32 inference")
+                readout = local[1].sampling_view(triple_moments, coherent=triple_coherent)
             eff_batch = min(eff_batch, readout.readout_batch)
             if (getattr(local[1], "geometry", None) is not None
                     and not model.training and local[0].dtype == torch.float32):
                 samplers[id(local[1])] = _GeometrySampler(
-                    model, local, temp, readout=readout, enforce_parities=triple_moments is not None
+                    model, local, temp, readout=readout, enforce_parities=use_triple
                 )
     # A single RNG stream gives identical subcircuits independent draws.
     counts = Counter()

@@ -324,7 +324,9 @@ def compile_readout(n, wiring, operators, *, available=None):
     if available is None:
         available = int(os.environ.get("SMQ_TENSOR_MB", "5120")) << 20
     try:
-        zs, packets, delta = _rotate(n, wiring, operators)
+        # Use the same unitary decompositions as the amplitude reader, including
+        # non-balanced mixers and controlled phases. Keep the operator error test.
+        zs, packets, delta = _rotate(n, wiring, operators, expand=True)
     except _Unsupported as exc:
         return None, {"reason": str(exc)}
     return _compile_frame(n, zs, packets, delta, available)
@@ -351,6 +353,9 @@ def _compile_frame(n, zs, packets, delta, available):
                                      available - constraint_bytes(constraints), info)
         if view is None:
             info["reason"] = reason + ". Paired parity sum exceeds the workspace"
+            if "peak_amplitude_rank" in info:
+                info["reason"] += (f". Coherent amplitude groups also exceed the workspace "
+                                   f"(largest group has {info['peak_amplitude_rank']} independent flips)")
         return view, info
 
     for layer, packet in enumerate(packets, 1):

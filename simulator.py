@@ -435,8 +435,16 @@ class LLMQuantumSimulator:
         simplify: bool = True,
         simplify_window: int | None = None,
         triple_moments: int | None = None,
+        triple_coherent: bool = False,
     ) -> dict[str, int]:
-        """Set triple_moments to try global parity sampling, then local moments of that order."""
+        """Both Triple modes try global parity and coherent amplitude groups.
+
+        triple_moments allows local moments of that order when necessary.
+        triple_coherent uses the full sign sum instead, which can take
+        exponential time. Both modes retain gate fitting and neural readout.
+        """
+        if triple_coherent and triple_moments is not None:
+            raise ValueError("Choose either triple_coherent or triple_moments")
         n = int(n_qubits) if n_qubits is not None else circuit_num_qubits(circuit)
         state = self._get_state(
             circuit,
@@ -456,6 +464,7 @@ class LLMQuantumSimulator:
             sample_progress_cb=sample_progress_cb,
             state=state,
             triple_moments=triple_moments,
+            triple_coherent=triple_coherent,
         )
 
     def execute_qasm(
@@ -471,6 +480,7 @@ class LLMQuantumSimulator:
         simplify: bool = True,
         simplify_window: int | None = None,
         triple_moments: int | None = None,
+        triple_coherent: bool = False,
     ) -> dict[str, int]:
         qc, n = circuit_from_qasm(qasm)
         return self.execute(
@@ -486,6 +496,7 @@ class LLMQuantumSimulator:
             simplify=simplify,
             simplify_window=simplify_window,
             triple_moments=triple_moments,
+            triple_coherent=triple_coherent,
         )
 
     def expectation_z(
