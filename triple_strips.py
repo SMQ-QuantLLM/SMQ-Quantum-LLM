@@ -114,7 +114,7 @@ def _column(local, offset, bits, incoming, outgoing, output):
     return initial, internal, vertical, final
 
 
-def _kernels(column, cross, col):
+def _kernels(column, cross, col, *, reverse=False, open_output=False):
     first, mixers, links, last = column
     if col % 2 == 0:
         first, last = last, first
@@ -122,11 +122,18 @@ def _kernels(column, cross, col):
         links = [v.T for v in reversed(links)]
     # M[out,in] D[previous,in] CZ[in,old]. A missing left edge leaves
     # an all-ones input. Move the previous axis behind the unvisited ones.
-    for i, mixer in enumerate(mixers):
+    order = range(len(mixers))
+    for i in reversed(order) if reverse else order:
+        mixer = mixers[i]
+        # In a batch the output diagonal is applied separately for each
+        # requested column. At the input end it sits *after* the CZ signs.
+        if open_output and not i and col % 2 == 0:
+            yield mixer if len(mixers) > 1 else last[:, None] * mixer
+            continue
         kernel = mixer * first if not i else mixer[None] * links[i-1].T[:, None, :]
         if col:
             kernel = kernel @ cross
-        if i == len(mixers) - 1:
+        if i == len(mixers) - 1 and not (open_output and col % 2):
             kernel = last[:, None] * kernel
         yield kernel
 
@@ -154,6 +161,65 @@ def _strip(gates, offset, incoming, outgoing, outputs):
                 tail = d ** (i - 1)
                 state.reshape(d, -1, d, tail)[:] = work.reshape(d, d, -1, tail).transpose(1, 2, 0, 3)
     return complex(state.sum())
+
+
+def _half(gates, rows, columns, bits, cross, reverse):
+    """One boundary vector per distinct output prefix (or suffix)."""
+    h, _, depth = gates.shape[:3]
+    d, repeats = 1 << h, (depth - 2) // 4
+    powers = 1 << np.arange(h - 1, -1, -1)
+    state = np.ones((d ** repeats, 1), complex)
+    ids = np.zeros(len(rows), dtype=np.intp)
+    for col in columns:
+        # Equal paths through the requested outputs share all work so far.
+        keys, ids = np.unique(ids * d + rows[:, :, col] @ powers, return_inverse=True)
+        state = np.take(state, keys // d, axis=1)
+        work = np.empty_like(state)
+        column = _column(gates[:, col], 0, bits, None, None, slice(None))
+        diagonal = column[-1][keys % d].T[:, None, :]
+        batch = len(keys)
+
+        def multiply(matrix):
+            nonlocal state, work
+            np.matmul(matrix, state.reshape(d, -1), out=work.reshape(d, -1))
+            state, work = work, state
+
+        # Odd columns end at the output, even columns start there.
+        # The right sweep transposes the left sweep without conjugation.
+        output_first = (col % 2 == 0) != reverse
+        if output_first:
+            if not reverse and col:
+                multiply(cross)
+            state.reshape(d, -1, batch)[:] *= diagonal
+        kernels = _kernels(column, cross, col, reverse=reverse, open_output=True)
+        for step, kernel in enumerate(kernels):
+            i = repeats - 1 - step if reverse else step
+            if not i:
+                multiply(kernel.T if reverse else kernel)
+                continue
+            tail = batch * d ** (i - 1)
+            if reverse:
+                work.reshape(d, d, -1, tail)[:] = state.reshape(d, -1, d, tail).transpose(2, 0, 1, 3)
+                np.matmul(kernel.swapaxes(1, 2), work.reshape(d, d, -1), out=state.reshape(d, d, -1))
+            else:
+                np.matmul(kernel, state.reshape(d, d, -1), out=work.reshape(d, d, -1))
+                state.reshape(d, -1, d, tail)[:] = work.reshape(d, d, -1, tail).transpose(1, 2, 0, 3)
+        if not output_first:
+            state.reshape(d, -1, batch)[:] *= diagonal
+            if reverse and col:
+                multiply(cross.T)
+    return state, ids
+
+
+def _strip_batch(gates, rows):
+    """Meet at one cut. Join only the prefix/suffix pairs that were requested."""
+    height, width = gates.shape[:2]
+    bits, cross = _signs(height)
+    mid = width // 2
+    rows = rows.reshape(len(rows), height, width)
+    left, a = _half(gates, rows, range(mid), bits, cross, False)
+    right, b = _half(gates, rows, range(width - 1, mid - 1, -1), bits, cross, True)
+    return np.array([left[:, i] @ right[:, j] for i, j in zip(a, b)])
 
 
 class StripPlan:
@@ -261,6 +327,23 @@ class StripPlan:
 
     def log_amplitudes(self, bits):
         """Return only complete sums, preserving their fitted global phase."""
+        # Reserve both boundaries, old and new paths, diagonal and scratch.
+        # A single row still fits wherever the original rolling sweep did.
+        if not self.cut_bits and len(bits) > 1:
+            batch = (self.available - self.workspace_bytes) // (96 << self.boundary_bits)
+            if batch >= 2:
+                rows = bits.detach().cpu().numpy()
+                if rows.shape != (len(bits), self.local.shape[0] * self.local.shape[1]) or (
+                    rows.min() < 0 or rows.max() > 1 or rows.dtype.kind not in "biu"
+                ):
+                    raise ValueError("Expected one binary digit per qubit")
+                z = np.concatenate([_strip_batch(self.local, rows[i:i+batch])
+                                    for i in range(0, len(rows), batch)]) * self.scalar
+                mag = np.abs(z)
+                with np.errstate(divide="ignore"):
+                    logs = np.log(mag)
+                phase = np.divide(z, mag, out=np.ones_like(z), where=mag != 0)
+                return torch.from_numpy(logs).to(bits.device), torch.from_numpy(phase).to(bits.device)
         values = []
         for row in bits.tolist():
             word = "".join(map(str, row))

@@ -14,10 +14,15 @@ import torch
 from .tetrahedron import _bits
 from .triple_interference import _indices, _schedule, _TooWide, _xor
 from .triple_parity import _mul, _rotate, _signed_groups, _Unsupported, stream_workspace
+from .vertex_field import _min_degree
 
 
 class AmplitudesUnavailable(ValueError):
     """The requested coherent calculation cannot use the bounded plan."""
+
+
+class UnsupportedFit(AmplitudesUnavailable):
+    """Use the original learned operators when a Pauli fit is unavailable."""
 
 
 class _FramePhase:
@@ -196,6 +201,9 @@ def _factors(rotations, zs, word, frame, selectors):
     """Low table bit selects the Pauli, high bit gives the Z/X crossing sign."""
     m = len(rotations)
     previous = [0] * len(zs)
+    # Project each wire's history onto the free signs as we go. A dense
+    # crossing then needs one XOR per wire, not one per prior rotation.
+    projected = [0] * len(zs)
     for j in chain(range(m), (m + i for i in frame)):
         if j < m:
             (x, z, r), angle = rotations[j]
@@ -208,10 +216,48 @@ def _factors(rotations, zs, word, frame, selectors):
             output = 1 << (j - m)
         s *= 1j ** ((r + 2 * (word & z).bit_count()) % 4)
         crossing = _xor(z, previous)
-        axes = selectors[j], _xor(crossing, selectors)
+        axes = selectors[j], _xor(z, projected)
         yield axes, (1 << j, crossing, output, np.array([c, s, c, -s], complex))
         for i in _bits(x):
             previous[i] |= 1 << j
+            projected[i] ^= selectors[j]
+
+
+def _amplitude_schedule(weights, hidden, available):
+    """Compare elimination orders on packed masks before building any tables."""
+    try:
+        original = _schedule(weights, hidden, [], available)
+    except _TooWide:
+        original = None
+    if original is not None and all(width <= 1 for width, _ in original[0]):
+        return original
+
+    # A common sign can touch every factor. Summing it first couples all
+    # its neighbors. Try eliminating the sparsely connected signs first.
+    # Skip the graph if even a single clique exceeds its width budget.
+    limit = (available >> 7).bit_length()
+    if all((x | z).bit_count() <= limit for (x, z), _ in weights):
+        scopes = (tuple(_bits(x | z)) for (x, z), _ in weights)
+        order = _min_degree(scopes, hidden, limit)
+        if order is not None:
+            perm = [0] * hidden
+            for new, old in enumerate(order):
+                perm[old] = 1 << new
+            # Only rename dummy sum variables. The physical output masks,
+            # phase shifts and factor indices stay in the original frame.
+            other = [((_xor(x, perm), _xor(z, perm)), f) for (x, z), f in weights]
+            try:
+                candidate = _schedule(other, hidden, [], available)
+            except _TooWide:
+                pass
+            else:
+                def cost(plan):
+                    return sum(len(factors) << width for width, factors in plan[0])
+                if original is None or cost(candidate) < cost(original):
+                    return candidate
+    if original is None:
+        raise _TooWide
+    return original
 
 
 class AmplitudePlan:
@@ -235,8 +281,18 @@ class AmplitudePlan:
             else:
                 self.constants.append(factor)
         self.weights = [factor for _, factor in weights]
-        self.code, stored, _ = _schedule(weights, hidden, [], available - self.nbytes)
+        self.code, stored, peak = _amplitude_schedule(weights, hidden, available - self.nbytes)
+        # Index maps depend on the circuit alone. Cache only maps that fit
+        # alongside the rolling sum, up to the size of the packed masks.
+        cache_bytes = min(self.nbytes, available - self.nbytes - stored - peak)
         self.nbytes += stored
+        for width, factors in self.code:
+            for k, (source, labels) in enumerate(factors):
+                size = np.dtype(np.intp).itemsize << (width + 1)
+                if size <= cache_bytes:
+                    factors[k] = source, _indices(labels, width)
+                    self.nbytes += size
+                    cache_bytes -= size
         self.reference, anchor = _anchor(n, gates)
         self.phase = phase * scalar * anchor
 
@@ -283,7 +339,7 @@ class AmplitudePlan:
                         return -np.inf, 1.
                     logmag += log(scale)
                     pair /= scale
-                idx = _indices(labels, width)
+                idx = labels if isinstance(labels, np.ndarray) else _indices(labels, width)
                 if source < 0:
                     factor = self.weights[~source]
                     pair *= factor[-1][idx ^ shift(factor)]
@@ -321,7 +377,7 @@ def compile_amplitudes(n, stream, available):
         plan.error = error
         return plan
     except _Unsupported as exc:
-        raise AmplitudesUnavailable(str(exc)) from exc
+        raise UnsupportedFit(str(exc)) from exc
     except _TooWide as exc:
         # A wide Pauli table can have a small spatial boundary. Keep the
         # gate stream available if the user needs to inspect separate terms.

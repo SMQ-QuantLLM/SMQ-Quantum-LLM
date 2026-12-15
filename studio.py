@@ -418,7 +418,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         bottom = layout(gap=6)
         bottom.addWidget(self.compare, 1)
         self.neural_amps = Switch("Neural amplitude estimates")
-        self.neural_amps.setChecked(True)
+        self.neural_amps.setChecked(False)
         self.neural_amps.toggled.connect(self._mark_previous)
         self.neural_amps.hide()
         bottom.addWidget(self.neural_amps, 1)
@@ -1182,8 +1182,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             tab = self.tabs.button(i)
             tab.setEnabled(res[key] is not None)
             self.ui.bind(tab.setToolTip, "Use Standard sampling for this view." if res[key] is None else "")
-        neural = res.get("neural_amplitudes", False)
-        self.all_columns.setVisible(res["llm_amp_map"] is not None and not neural)
+        self.all_columns.setVisible(res["llm_amp_map"] is not None and res.get("triple_moments") is None)
         if not self.tabs.button(self.mode).isEnabled():
             self.tabs.button(1).setChecked(True)
             self.mode = 1
@@ -1262,7 +1261,7 @@ class Studio(W.QMainWindow, _StudioJobs):
     def _columns(self):
         if not self.last:
             return
-        full = self.all_columns.isChecked() or self.last.get("neural_amplitudes", False)
+        full = self.all_columns.isChecked() or self.last.get("triple_moments") is not None
         widths = []
         for i, (key, _, width) in enumerate(COLUMNS):
             hide = i >= 7 and not full

@@ -7,7 +7,7 @@ import warnings
 import torch
 
 from . import triple_parity
-from .tensor_register import TensorRegister
+from .tensor_register import TensorBudgetExceeded, TensorRegister
 from .tetrahedron import GateStream, TetrahedralMap
 
 
@@ -29,6 +29,7 @@ class TripleRegister(TensorRegister):
         self._readout_stream = None
         self._amp_stream = None
         self._amplitudes = None
+        self._direct_field = False
         self._stream = GateStream()
 
     def apply(self, qubits, u1, u2, *, last):
@@ -135,23 +136,32 @@ class TripleRegister(TensorRegister):
         """Bounded complex readout, independent of the sampled probabilities."""
         if isinstance(self.geometry, TetrahedralMap):
             return self.log_amplitudes(bits)
-        from .triple_amplitudes import AmplitudesUnavailable, compile_amplitudes
+        from .triple_amplitudes import AmplitudesUnavailable, UnsupportedFit, compile_amplitudes
 
-        if self._amplitudes is None:
+        if self._amplitudes is None and not self._direct_field:
             stream = self._readout_stream or self._amp_stream
             if stream is None:
                 raise AmplitudesUnavailable(self.parity_info["reason"])
-            plan = compile_amplitudes(self.n, stream, self.budget - self.storage)
-            self._amplitudes = plan
-            self.storage += plan.nbytes
+            try:
+                plan = compile_amplitudes(self.n, stream, self.budget - self.storage)
+            except UnsupportedFit:
+                self._direct_field = True
+            else:
+                self._amplitudes = plan
+                self.storage += plan.nbytes
+                warnings.warn(
+                    "Triple amplitudes use fitted operators. "
+                    f"Estimated relative operator error bound {plan.error:.3g}.",
+                    RuntimeWarning, stacklevel=3,
+                )
             if self._amp_stream is not None:
                 self.storage -= stream.nbytes
                 self._amp_stream = None
-            warnings.warn(
-                "Triple amplitudes use fitted operators. "
-                f"Estimated relative operator error bound {plan.error:.3g}.",
-                RuntimeWarning, stacklevel=3,
-            )
+        if self._direct_field:
+            try:
+                return self.geometry.log_amplitudes(bits, workspace=self.budget - self.storage)
+            except TensorBudgetExceeded as exc:
+                raise AmplitudesUnavailable(str(exc)) from exc
         return self._amplitudes.log_amplitudes(bits)
 
     def log_amplitudes(self, bits):

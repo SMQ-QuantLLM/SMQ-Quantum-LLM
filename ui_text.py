@@ -3,9 +3,8 @@
 LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
-    "Triple samples the shots. Neural estimates use the learned gate matrices on every circuit. "
-    "Interior sites can hold two wires. The estimator retains up to 32 Schmidt values between sites. "
-    "Turn estimates off to request a Triple sum when feasible."
+    "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
+    "Enable neural estimates for a separate, slower calculation with up to 32 Schmidt values per bond."
 )
 
 ZH_CN = {
@@ -52,8 +51,8 @@ ZH_CN = {
     "Triple approx. · Order 4": "Triple 近似采样 · 四阶",
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     SAMPLING_TIP: (
-        "Triple 负责测量采样。神经网络使用学到的量子门矩阵估算振幅。内部张量可包含两个量子比特，"
-        "相邻张量间最多保留 32 个施密特系数。关闭估算后，将在可行时使用 Triple 求和。"
+        "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
+        "启用神经网络振幅估算将单独执行较慢的计算，每个键最多保留 32 个施密特系数。"
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",
@@ -229,6 +228,7 @@ ZH_CN = {
     "Two-wire sites {}": "双量子比特张量数 {}",
     "Computing Triple amplitudes for displayed states …": "正在使用 Triple 计算所显示量子态的振幅…",
     "Amplitudes unavailable": "无法获得振幅",
+    "Enable neural amplitude estimates for a separate calculation.": "可启用神经网络振幅估算来单独计算。",
     "Absolute amplitudes": "绝对振幅",
     "Absolute amplitudes from fitted gates": "由拟合量子门计算的绝对振幅",
     "exact statevector skipped (n={} > 20)": "已跳过精确态矢量计算（n={} > 20）",

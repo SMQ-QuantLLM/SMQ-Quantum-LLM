@@ -358,7 +358,7 @@ class _StudioJobs:
         threading.Thread(target=work, daemon=True).start()
 
     def _start_execution(self, qasm, sim, ck, shots, temp, seed, top, compare,
-                         triple_moments=None, *, neural_amplitudes=True):
+                         triple_moments=None, *, neural_amplitudes=False):
         def work() -> None:
             sampling = False
             try:
@@ -472,11 +472,14 @@ class _StudioJobs:
                         if projected:
                             notes.append(Message("{} local distributions projected onto the probability simplex", projected))
                     words = list(counts)[:top]
-                    if neural_amplitudes:
+                    # With no remaining interactions Triple already holds the
+                    # normalized one-wire spinors, including their phases.
+                    use_estimator = neural_amplitudes and any(reg.pair_updates for reg in registers)
+                    if use_estimator:
                         self.q.put(("status", "Estimating complex amplitudes with the neural network …"))
                         try:
                             amp_map, info = sim.neural_amplitudes_for_bitstrings(qc, words, n, return_info=True)
-                        except (TensorBudgetExceeded, FloatingPointError) as exc:
+                        except (TensorBudgetExceeded, FloatingPointError, torch.linalg.LinAlgError) as exc:
                             amp_map = None
                             notes[:0] = ["Neural estimates unavailable", str(exc)]
                         else:
@@ -493,15 +496,16 @@ class _StudioJobs:
                             amps = _amplitudes_bits_from_state(
                                 sim.model, state, bits, n, sim.device, canonical_phase=False, triple=True,
                             )
-                        except AmplitudesUnavailable as exc:
+                        except (AmplitudesUnavailable, TensorBudgetExceeded) as exc:
                             amp_map = None
-                            notes.extend(["Amplitudes unavailable", str(exc)])
+                            notes.extend(["Amplitudes unavailable", str(exc),
+                                          "Enable neural amplitude estimates for a separate calculation."])
                         else:
                             amp_map = dict(zip(words, amps.tolist()))
                             fitted = any(getattr(reg, "_amplitudes", None) is not None for reg in registers)
                             notes.append("Absolute amplitudes from fitted gates" if fitted else "Absolute amplitudes")
                     res.update(
-                        sampling_note=joined(" · ", notes), neural_amplitudes=neural_amplitudes and amp_map is not None,
+                        sampling_note=joined(" · ", notes), neural_amplitudes=use_estimator and amp_map is not None,
                         obs=None, llm_amp_map=amp_map, llm_probs=None, exact_amps=None, exact_probs=None,
                         tvd=None, fidelity=None, amp_fidelity=None, compare_note=None,
                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
@@ -990,7 +994,7 @@ class SMQLLMGuiApp(_StudioJobs):
         options.grid(row=1, column=0, columnspan=col + 4, sticky="ew", padx=6)
         self.compare = ttk.Checkbutton(options, text="Compare with exact simulator", variable=self.var_compare)
         self.compare.pack(side="left")
-        self.var_neural_amps = tk.BooleanVar(value=True)
+        self.var_neural_amps = tk.BooleanVar(value=False)
         self.neural_amps = ttk.Checkbutton(
             options, text="Neural amplitude estimates", variable=self.var_neural_amps, state="disabled"
         )
@@ -1574,8 +1578,8 @@ class SMQLLMGuiApp(_StudioJobs):
         ymax = max(
             max(r["llm_mag"], r["exact_mag"] or 0.0) for r in rows
         ) * 1.18 or 1.0
-        neural = res.get("neural_amplitudes", False)
-        ymax = min(ymax if neural else max(ymax, 0.2), 1.15)
+        absolute = res.get("triple_moments") is not None
+        ymax = min(ymax if absolute else max(ymax, 0.2), 1.15)
 
         left, right_pad, top, bottom = 54, 110, 42, (68 if res["n"] > 4 else 46)
         pw, ph = max(40, w - left - right_pad), max(40, h - top - bottom)
@@ -1587,7 +1591,7 @@ class SMQLLMGuiApp(_StudioJobs):
             c.create_text(
                 left - 8,
                 y,
-                text=format(ymax * k / 4.0, ".2g" if neural else ".2f"),
+                text=format(ymax * k / 4.0, ".2g" if absolute else ".2f"),
                 anchor="e",
                 fill=THEME["text_muted"],
                 font=("Courier", 8),
@@ -1629,7 +1633,7 @@ class SMQLLMGuiApp(_StudioJobs):
                 fill=THEME["bg_panel"],
                 outline=lcol,
             )
-            if lmag > (0 if neural else 1e-4):
+            if lmag > (0 if absolute else 1e-4):
                 c.create_line(
                     dcx,
                     dcy,

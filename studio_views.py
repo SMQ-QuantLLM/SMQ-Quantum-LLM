@@ -802,7 +802,7 @@ class ReadoutChart(W.QAbstractScrollArea):
                     angle = row["llm_phase" if j == 0 else "exact_phase"]
                     if j == 0:
                         color = phase_to_hex(angle, 72, 63)
-                    if v > (0 if self.result.get("neural_amplitudes") else 1e-6) and bw > 11:
+                    if v > (0 if self.result.get("triple_moments") is not None else 1e-6) and bw > 11:
                         p.setPen(QPen(QColor(color), 1.3))
                         p.setBrush(QColor(PANEL))
                         p.drawEllipse(QPointF(x, y - 9), 5.5, 5.5)

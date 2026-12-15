@@ -410,8 +410,8 @@ class VertexField:
             f"Triple operator or input storage exceeds SMQ_TENSOR_MB={self.budget >> 20}."
         )
 
-    def _sweep(self, paired, *, probabilities=False):
-        key = paired, probabilities
+    def _sweep(self, paired, *, probabilities=False, workspace=None):
+        key = paired, probabilities, workspace
         if key in self._sweeps:
             return self._sweeps[key]
         if probabilities:
@@ -444,11 +444,17 @@ class VertexField:
         count = m * (1 + paired)
         rows = 2 if paired or probabilities else 1
         available = self.budget - self.nbytes * rows
+        if workspace is not None:
+            available = min(available, workspace - self.nbytes * (rows - 1))
         if available < rows * (128 * self.n + 192):
             self._fail()
         try:
             sweep = _Sweep(count, fields, probes, order, available, paired_order, rows)
         except _TooWide:
+            if workspace is not None:
+                # Selected Triple amplitudes must fit in one sweep. Slicing
+                # can multiply the work by 2**cuts even for one output.
+                raise TensorBudgetExceeded("Triple amplitude sweep exceeds the workspace") from None
             sweep = _SlicedSweep(count, fields, probes, order, available, rows)
         self._sweeps[key] = sweep
         return sweep
@@ -457,8 +463,8 @@ class VertexField:
         r = self.rotations[q]
         return (r.conj().T @ matrix @ r).T[None]
 
-    def _reader(self, batch=1):
-        sweep = self._sweep(True)
+    def _reader(self, batch=1, *, workspace=None):
+        sweep = self._sweep(True, workspace=workspace)
         if batch > sweep.batch:
             self._fail()
         reader = sweep.reader(batch)
@@ -474,9 +480,11 @@ class VertexField:
             self._reader()
         return self._norm
 
-    def log_amplitudes(self, rows):
+    def log_amplitudes(self, rows, *, workspace=None):
+        if self._norm is None and workspace is not None:
+            self._reader(workspace=workspace)
         norm = self.log_norm2 * 0.5
-        sweep = self._sweep(False)
+        sweep = self._sweep(False, workspace=workspace)
         mags, phases = [], []
         for group in rows.split(sweep.batch):
             bits = group.detach().cpu().numpy().astype(np.intp, copy=False)
