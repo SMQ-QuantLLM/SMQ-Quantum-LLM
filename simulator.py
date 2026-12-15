@@ -26,7 +26,7 @@ from .qasm import _LazyInstructions, circuit_from_qasm
 from .tetrahedron import TetrahedralMap
 from .tokenizer import CircuitTokenizer
 from .triple_amplitudes import AmplitudesUnavailable
-from .triple_correction import CoherentSigns, preview_plan
+from .triple_correction import CoherentSigns, block_plan
 from .triple_register import TripleRegister
 from .utils import default_device
 
@@ -254,8 +254,8 @@ class LLMQuantumSimulator:
             if isinstance(plan, CoherentSigns):
                 # When local responses are cheap, finish all signs in one
                 # batched sweep and skip the phase-free sampler preview.
-                grouped = preview_plan(self.model, reg, learned=max_bond is not None)
-                if grouped is not None and grouped.work_per_term <= plan.work_per_term * plan.term_count:
+                grouped = block_plan(self.model, reg, learned=max_bond is not None, alternative=plan)
+                if grouped is not None:
                     plan = grouped
                     info["block_readout"] = True
                 del grouped
@@ -294,7 +294,8 @@ class LLMQuantumSimulator:
             digits = np.frombuffer("".join(words).encode("ascii"), dtype=np.uint8)
             bits = torch.from_numpy((digits - ord("0")).reshape(-1, n))
             for i, (wires, reader) in enumerate(readers):
-                if _sign_progress is not None and isinstance(reader, CoherentSigns):
+                if (_sign_progress is not None and hasattr(reader, "sign_width")
+                        and not getattr(reader, "skip_preview", False)):
                     mag, factor = reader.log_amplitudes(
                         bits[:, wires], progress=lambda offset, *args: _sign_progress(start + offset, *args))
                 else:

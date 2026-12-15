@@ -418,7 +418,7 @@ class CoherentSigns:
 
 
 @torch.no_grad()
-def coherent_signs(head, n, stream, available, *, preview_work=None):
+def coherent_signs(head, n, stream, available, *, block_work=None):
     """Try a complete sum directly from the retained local matrices."""
     # Charge the gate records and the small local factors separately
     # from the large, short-lived sign messages.
@@ -444,12 +444,12 @@ def coherent_signs(head, n, stream, available, *, preview_work=None):
         reserve = 512 * (len(ops) + n)
         if available <= reserve:
             return None
-        if preview_work is None:
+        if block_work is None:
             plan = CoherentSigns(_field(n, ops), available - reserve, local is not None)
         else:
             from .triple_blocks import compile_blocks
 
-            plan = compile_blocks(n, *_split_output(ops), available - reserve, preview_work)
+            plan = compile_blocks(n, *_split_output(ops), available - reserve, block_work)
             if plan is None:
                 return None
             plan.learned = local is not None
@@ -460,13 +460,17 @@ def coherent_signs(head, n, stream, available, *, preview_work=None):
         return None
 
 
-def preview_plan(model, reg, *, learned=True):
-    """Use a complete block sum if it costs less than scoring a word with the decoder."""
+def block_plan(model, reg, *, learned=True, alternative=None):
+    """Price a grouped readout against the sampler or a complete sign plan."""
     stream = reg.predicted_stream
     if stream is None:
         return None
-    # Compare with the Q/K/V and output projections of the readout blocks.
-    # This only chooses the preview method. The sign stream remains unrestricted.
-    work = 4 * len(model.readout_blocks) * reg.n * model.cfg.d_model ** 2
+    # Use the decoder's Q/K/V and output projections as a cost estimate.
+    # More expensive sums still run, with a provisional preview and progress.
+    decoder_work = 4 * len(model.readout_blocks) * reg.n * model.cfg.d_model ** 2
+    work = decoder_work if alternative is None else alternative.work_per_term * alternative.term_count
     head = getattr(model, "triple_correction", None) if learned else None
-    return coherent_signs(head, reg.n, stream, reg.budget - reg.storage, preview_work=work)
+    plan = coherent_signs(head, reg.n, stream, reg.budget - reg.storage, block_work=work)
+    if plan is not None:
+        plan.skip_preview = plan.work_per_term <= decoder_work
+    return plan

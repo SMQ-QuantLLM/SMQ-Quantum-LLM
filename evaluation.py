@@ -472,7 +472,7 @@ def _triple_magnitude_estimates(model, state, words, *, sampler_only=False):
     While a wider sign sum is already running, Studio requests only the
     unit-temperature sampler estimate. It carries no complex phase.
     """
-    from .triple_correction import preview_plan
+    from .triple_correction import block_plan
 
     if not words:
         return {}
@@ -482,7 +482,7 @@ def _triple_magnitude_estimates(model, state, words, *, sampler_only=False):
     views = []
     for wires, local in parts:
         h, reg = local[:2]
-        reader = None if sampler_only else preview_plan(model, reg)
+        reader = None if sampler_only else block_plan(model, reg)
         if reader is not None:
             views.append((wires, h, None, reader))
             continue

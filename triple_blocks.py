@@ -51,6 +51,8 @@ def _layout(n, ops, blocks, space, work):
         p, q = len(before), len(after)
         remaining = len(active) - p
         # Each output pattern on the block selects a 2**p by 2**q map.
+        if max(len(block) + p + q, len(active) + q) > work.bit_length():
+            return None
         size = 1 << (len(block) + p + q)
         total += (1 << (len(active) + q)) + len(local) * size
         stored += 16 * size
@@ -110,11 +112,13 @@ class BlockReadout:
         self.phase = phase
         self.output_cz = output_cz
 
-    def _read(self, bits):
+    def _read(self, bits, offset, progress):
         rows = len(bits)
         x = np.ones((rows, 1), dtype=np.complex128)
         logs = np.zeros(rows)
         for i, (block, perm, kernel) in enumerate(self.kernels, 1):
+            if progress is not None:
+                progress(offset, 0, 0, i - 1, len(self.kernels))
             index = bits[:, block[0]]
             if len(block) == 2:
                 index = 2 * index + bits[:, block[1]]
@@ -133,14 +137,14 @@ class BlockReadout:
         with np.errstate(divide="ignore"):
             return logs + np.log(mag), value / np.where(mag, mag, 1.)
 
-    def log_amplitudes(self, bits):
+    def log_amplitudes(self, bits, *, progress=None):
         rows = bits.detach().cpu().numpy().astype(np.intp, copy=False)
-        results = (self._read(rows[i:i + self.batch]) for i in range(0, len(rows), self.batch))
+        results = (self._read(rows[i:i + self.batch], i, progress) for i in range(0, len(rows), self.batch))
         return tuple(torch.as_tensor(np.concatenate(part), device=bits.device) for part in zip(*results))
 
 
 def compile_blocks(n, ops, phase, output_cz, space, work):
-    """Select a complete sweep only when it fits the preview's time and space estimates."""
+    """Compare complete sweeps before building any response matrices."""
     links = Counter((min(a, b), max(a, b)) for a, b, _ in ops if b >= 0)
     if not links:
         return None
