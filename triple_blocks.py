@@ -2,7 +2,8 @@
 
 Inside a block the local matrices and CZ signs are applied in circuit order.
 Across blocks, a CZ passes one bit from the earlier block to the later one.
-Both values of every bit are summed before the answer is returned.
+Every kept crossing has its own independent sign. Optional one-pass
+projection replaces selected crossings with local unitary factors.
 """
 from collections import Counter
 
@@ -22,7 +23,144 @@ def _pairs(n, links):
     return blocks
 
 
-def _layout(n, ops, blocks, space, work):
+def _resolve_links(n, ops):
+    """Resolve CZ controls that are still separable and in a basis state."""
+    local = [np.array([1., 0.], complex)] * n
+    z = np.diag([1., -1.])
+    remaining = []
+    resolved, bound = 0, 0.
+    for a, b, op in ops:
+        if b < 0:
+            if local[a] is not None:
+                local[a] = op @ local[a]
+            remaining.append((a, b, op))
+            continue
+        for control, target in ((a, b), (b, a)):
+            state = local[control]
+            if state is None:
+                continue
+            small = min(abs(state[0]), abs(state[1]))
+            if small > 8 * np.finfo(float).eps:
+                continue
+            # Charge the maximum difference between I and Z on the tiny
+            # residual component. The global CZ phase is already factored out.
+            bound += 2 * small
+            resolved += 1
+            if abs(state[1]) > abs(state[0]):
+                remaining.append((target, -1, z))
+                if local[target] is not None:
+                    local[target] = z @ local[target]
+            break
+        else:
+            local[a] = local[b] = None
+            remaining.append((a, b, op))
+    return remaining, resolved, float(bound)
+
+
+def _project_links(n, ops, blocks, work):
+    """Choose independent temporal signs under a one-sweep work estimate.
+
+    Each incident sign doubles a local response. A sign between blocks a
+    and b also doubles every boundary it spans. Offer one sign per wire
+    pair before adding more, preferring short spans on each round.
+    """
+    owner = [0] * n
+    for i, group in enumerate(blocks):
+        for wire in group:
+            owner[wire] = i
+    links = {}
+    local = [0] * len(blocks)
+    for idx, (a, b, _) in enumerate(ops):
+        local[owner[a]] += 1
+        if b >= 0 and owner[a] != owner[b]:
+            local[owner[b]] += 1
+            links.setdefault((min(a, b), max(a, b)), []).append(idx)
+    # Split the work estimate between sweeping and tabulating the responses.
+    per_block = max(1, work // (2 * len(blocks)))
+    capacity = per_block.bit_length() - 1
+    degree = [max(0, (per_block // max(1, count)).bit_length() - 1 - len(group))
+              for group, count in zip(blocks, local)]
+    spans = {pair: sorted(owner[q] for q in pair) for pair in links}
+    order = sorted(links, key=lambda pair: (spans[pair][1] - spans[pair][0], pair))
+    load = [0] * len(blocks)
+    kept = Counter()
+    while order:
+        again = []
+        for pair in order:
+            a, b = spans[pair]
+            if not degree[a] or not degree[b] or max(load[a:b + 1]) >= capacity:
+                continue
+            degree[a] -= 1
+            degree[b] -= 1
+            for j in range(a, b + 1):
+                load[j] += 1
+            kept[pair] += 1
+            if kept[pair] < len(links[pair]):
+                again.append(pair)
+        order = again
+
+    projected = {}
+    for pair, occurrences in links.items():
+        # Spread the independent signs over time. Project each remaining CZ
+        # onto a single unitary product, alternating the two orientations.
+        k = kept[pair]
+        retain = {(2 * i + 1) * len(occurrences) // (2 * k) for i in range(k)}
+        orientation = 1
+        for j, idx in enumerate(occurrences):
+            if j not in retain:
+                projected[idx] = orientation
+                orientation = -orientation
+    return projected
+
+
+def _frontier_orders(n, links, stride, space):
+    """Look ahead across two neighboring columns before projecting any links."""
+    rows = (n + stride - 1) // stride
+    if not 1 < rows <= stride:
+        return
+    wires = sorted(range(n), key=lambda q: (q % stride, q // stride))
+    position = {q: i for i, q in enumerate(wires)}
+    neighbors = [{} for _ in wires]
+    for (a, b), count in links.items():
+        i, j = position[a], position[b]
+        neighbors[i][j] = neighbors[j][i] = count
+    degrees = [sum(row.values()) for row in neighbors]
+    # A consumed set determines the open links. Keep its cheapest ordering
+    # and compare alternatives by peak live signs, then total sweep work.
+    paths = {0: (0, 0, 0, ())}
+    limit = (space // 16).bit_length()
+    for _ in wires:
+        candidates = {}
+        for mask, (peak, cost, live, path) in paths.items():
+            # First wire in column order that has not yet been consumed.
+            start = (mask ^ (mask + 1)).bit_length() - 1
+            for i in range(start, min(n, start + 2 * rows)):
+                if mask >> i & 1:
+                    continue
+                before = sum(count for j, count in neighbors[i].items() if mask >> j & 1)
+                after = degrees[i] - before
+                opened = live + after - before
+                if opened > limit:
+                    continue
+                key = mask | (1 << i)
+                score = max(peak, opened), cost + (1 << (live + after)), opened
+                if key not in candidates or score < candidates[key][:3]:
+                    candidates[key] = (*score, path + ((wires[i], opened),))
+        if not candidates:
+            return
+        paths = dict(sorted(candidates.items(), key=lambda item: item[1])[:rows])
+    peak, _, _, path = next(iter(paths.values()))
+    yield [(q,) for q, _ in path]
+    # Fuse the operations on either side of a peak. Their shared signs
+    # stay inside the pair and the largest intermediate need never exist.
+    fused = []
+    steps = iter(path)
+    for q, opened in steps:
+        fused.append((q, next(steps)[0]) if opened == peak and peak else (q,))
+    yield fused
+
+
+def _layout(n, ops, blocks, space, work, projected=None):
     """Price all live boundaries and response matrices before allocating any."""
     owner = [None] * n
     for i, block in enumerate(blocks):
@@ -39,6 +177,14 @@ def _layout(n, ops, blocks, space, work):
         j, other = owner[b]
         if i == j:
             gates[i].append((axis, None, None))
+            continue
+        if projected and edge in projected:
+            # CZ = sum_s exp(-isπ/4) S^s x S^s / sqrt(2). Keep one term
+            # with unit magnitude so the approximate circuit stays unitary.
+            sign = projected[edge]
+            turn = np.diag([1., sign * 1j])
+            gates[i].append((axis, turn * np.exp(-.25j * np.pi * sign), None))
+            gates[j].append((other, turn, None))
             continue
         gates[i].append((axis, None, i < j))
         gates[j].append((other, None, j < i))
@@ -70,7 +216,7 @@ def _layout(n, ops, blocks, space, work):
     return total, stored, peak, width, steps
 
 
-def _kernel(block, gates, perm, p, q):
+def _kernel(block, gates, perm, p, q, *, phase_basis=False):
     """Tabulate a local response for all outputs and all incident signs."""
     m = len(block)
     state = np.zeros((2,) * m, dtype=np.complex128)
@@ -88,13 +234,20 @@ def _kernel(block, gates, perm, p, q):
             position = len(incoming) + len(outgoing)
             state = np.stack((state, state))
             local = np.moveaxis(state, axis, -1)
-            if emit:
+            if phase_basis:
+                # Each encounter creates a NEW axis, even on the same link.
+                # Thus ++, +-, -+ and -- all survive a pair of crossings.
+                local[0, ..., 1] *= 1j
+                local[1, ..., 1] *= -1j
+                if emit:
+                    local[0] *= .5 - .5j
+                    local[1] *= .5 + .5j
+            elif emit:
                 local[0, ..., 1] = 0
                 local[1, ..., 0] = 0
-                outgoing.append(position)
             else:
                 local[1, ..., 1] *= -1
-                incoming.append(position)
+            (outgoing if emit else incoming).append(position)
     axes = tuple(range(p + q, p + q + m)) + tuple(p + q - 1 - i for i in incoming + outgoing)
     response = state.transpose(axes).reshape(1 << m, 1 << p, 1 << q)
     return block, perm, np.ascontiguousarray(response)
@@ -148,7 +301,7 @@ class BlockReadout:
     """A complete one-pass sign sum with shared, output-indexed local responses."""
     term_count = 1
 
-    def __init__(self, layout, phase, output_cz, space):
+    def __init__(self, layout, phase, output_cz, space, *, phase_basis=False, projected=0):
         self.work_per_term, stored, peak, self.sign_width, steps = layout
         self.workspace_bytes = stored + peak
         self.batch = min((space - stored) // peak, max(1, (4 << 20) // peak))
@@ -156,7 +309,13 @@ class BlockReadout:
         # Input decoding, sort keys, split metadata and output scalars.
         self._query_bytes = 24 * sum(len(step[0]) for step in steps) + 256
         self.query_batch = max(1, (self._space - peak * self.batch) // self._query_bytes)
-        self.kernels = [_kernel(*step) for step in steps]
+        self.phase_basis = phase_basis
+        if phase_basis:
+            self.projected_crossings = projected
+            self.independent_signs = sum(step[-1] for step in steps)
+            self.batch = max(1, self._space // (peak + self._query_bytes))
+            self.query_batch = self.batch
+        self.kernels = [_kernel(*step, phase_basis=phase_basis) for step in steps]
         self.phase = phase
         self.output_cz = output_cz
 
@@ -251,18 +410,43 @@ class BlockReadout:
         return tuple(torch.as_tensor(part, device=bits.device) for part in shared)
 
 
-def compile_blocks(n, ops, phase, output_cz, space, work):
-    """Compare complete sweeps before building any response matrices."""
+def compile_blocks(n, ops, phase, output_cz, space, work, *, phase_basis=False, projection_work=None):
+    """Try a complete sweep first. Only project if the caller permits it."""
     links = Counter((min(a, b), max(a, b)) for a, b, _ in ops if b >= 0)
-    if not links:
+    if not links and not phase_basis:
         return None
-    stride = max(b - a for a, b in links)
+    stride = max((b - a for a, b in links), default=1)
+    groups = (_pairs(n, links), [(q,) for q in range(n)])
+    orders = [sorted(blocks, key=lambda block: (block[0] % step, block[0] // step))
+              for blocks in groups for step in dict.fromkeys((stride, 1))]
+    def complete_orders():
+        yield from orders
+        # Search when an ordinary block sweep cannot fit even one word
+        # in the reader's usual 4 MiB tile.
+        if phase_basis and (best is None or best[2] > 4 << 20):
+            yield from _frontier_orders(n, links, stride, space)
+
     best = None
-    for groups in (_pairs(n, links), [(q,) for q in range(n)]):
-        for step in dict.fromkeys((stride, 1)):
-            order = sorted(groups, key=lambda block: (block[0] % step, block[0] // step))
-            candidate = _layout(n, ops, order, space, work)
-            if candidate is not None and (best is None or candidate[:3] < best[:3]):
-                best = candidate
-                work = best[0]
-    return None if best is None else BlockReadout(best, phase, output_cz, space)
+    for order in complete_orders():
+        candidate = _layout(n, ops, order, space, work)
+        if candidate is not None and (best is None or candidate[:3] < best[:3]):
+            best = candidate
+            work = best[0]
+    if best is not None:
+        return BlockReadout(best, phase, output_cz, space, phase_basis=phase_basis)
+    if projection_work is None:
+        return None
+
+    # Prefer the fewest projected gates, then the least expensive layout.
+    choice = None
+    for order in orders:
+        projected = _project_links(n, ops, order, projection_work)
+        candidate = _layout(n, ops, order, space, work, projected)
+        if candidate is None:
+            continue
+        key = (len(projected), *candidate[:3])
+        if choice is None or key < choice:
+            choice, best = key, candidate
+    if best is None:
+        return None
+    return BlockReadout(best, phase, output_cz, space, phase_basis=True, projected=choice[0])

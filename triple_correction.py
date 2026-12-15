@@ -418,8 +418,8 @@ class CoherentSigns:
 
 
 @torch.no_grad()
-def coherent_signs(head, n, stream, available, *, block_work=None):
-    """Try a complete sum directly from the retained local matrices."""
+def coherent_signs(head, n, stream, available, *, block_work=None, phase_basis=False, projection_work=None):
+    """Build a sign sum from the local matrices, optionally allowing link projection."""
     # Charge the gate records and the small local factors separately
     # from the large, short-lived sign messages.
     if available <= 512 * (len(stream.wiring) // 3 + n):
@@ -447,11 +447,17 @@ def coherent_signs(head, n, stream, available, *, block_work=None):
         if block_work is None:
             plan = CoherentSigns(_field(n, ops), available - reserve, local is not None)
         else:
-            from .triple_blocks import compile_blocks
+            from .triple_blocks import _resolve_links, compile_blocks
 
-            plan = compile_blocks(n, *_split_output(ops), available - reserve, block_work)
+            internal, phase, output_cz = _split_output(ops)
+            if phase_basis:
+                internal, count, bound = _resolve_links(n, internal)
+            plan = compile_blocks(n, internal, phase, output_cz, available - reserve, block_work,
+                                  phase_basis=phase_basis, projection_work=projection_work)
             if plan is None:
                 return None
+            if phase_basis:
+                plan.resolved_crossings, plan.resolution_bound = count, bound
             plan.learned = local is not None
         plan.workspace_bytes += reserve
         plan.error = expm1(error)
@@ -460,7 +466,7 @@ def coherent_signs(head, n, stream, available, *, block_work=None):
         return None
 
 
-def block_plan(model, reg, *, learned=True, alternative=None):
+def block_plan(model, reg, *, learned=True, alternative=None, one_shot=False):
     """Price a grouped readout against the sampler or a complete sign plan."""
     stream = reg.predicted_stream
     if stream is None:
@@ -470,7 +476,10 @@ def block_plan(model, reg, *, learned=True, alternative=None):
     decoder_work = 4 * len(model.readout_blocks) * reg.n * model.cfg.d_model ** 2
     work = decoder_work if alternative is None else alternative.work_per_term * alternative.term_count
     head = getattr(model, "triple_correction", None) if learned else None
-    plan = coherent_signs(head, reg.n, stream, reg.budget - reg.storage, block_work=work)
+    project = one_shot and learned and alternative is not None
+    plan = coherent_signs(head, reg.n, stream, reg.budget - reg.storage,
+                          block_work=work, phase_basis=project,
+                          projection_work=decoder_work if project and alternative.term_count > 1 else None)
     if plan is not None:
         plan.skip_preview = plan.work_per_term <= decoder_work
     return plan

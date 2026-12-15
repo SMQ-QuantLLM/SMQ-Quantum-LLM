@@ -429,13 +429,24 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.compare.setToolTip(self.compare_tip)
         bottom.addWidget(self.settings_info)
         box.addLayout(bottom)
+        self.one_shot = Switch("One-pass projection")
+        self.one_shot.setChecked(True)
+        self.one_shot.setToolTip(SAMPLING_TIP)
+        self.one_shot.hide()
+        self.one_shot.toggled.connect(self._mark_previous)
+        self.neural_amps.toggled.connect(self._projection_visibility)
+        box.addWidget(self.one_shot)
         self.sampling.currentIndexChanged.connect(self._sampling_changed)
         return card
+
+    def _projection_visibility(self):
+        self.one_shot.setVisible(not self.neural_amps.isHidden() and self.neural_amps.isChecked())
 
     def _sampling_changed(self, index):
         triple = tuple(SAMPLING_MODES.values())[index] is not None
         self.compare.setVisible(not triple)
         self.neural_amps.setVisible(triple)
+        self._projection_visibility()
         self.ui.bind(self.settings_info.setToolTip, SAMPLING_TIP if triple else self.compare_tip)
         self._mark_previous()
 
@@ -1005,6 +1016,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.sampling.currentIndex(),
             self.compare.isChecked(),
             self.neural_amps.isChecked(),
+            self.one_shot.isChecked(),
             *(x.text() for x in self.fields),
         )
 
@@ -1033,6 +1045,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.sampling,
             self.compare,
             self.neural_amps,
+            self.one_shot,
             *self.fields,
         ):
             widget.setEnabled(not kind)
@@ -1090,6 +1103,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.compare.isChecked() and order is None,
             triple_moments=order,
             neural_amplitudes=self.neural_amps.isChecked(),
+            one_shot=self.one_shot.isChecked(),
         )
 
     def _progress(self, payload, sampling=False):

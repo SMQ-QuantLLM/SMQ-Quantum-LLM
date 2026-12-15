@@ -209,13 +209,15 @@ class LLMQuantumSimulator:
     def neural_amplitudes_for_bitstrings(
         self, circuit, bitstrings: Sequence[str], n_qubits: int | None = None, *,
         max_bond: int | None = 32, pair_wires: bool = True, return_info: bool = False,
-        max_sign_work: int | None = None, _state=None, _sign_progress=None,
+        max_sign_work: int | None = None, one_shot: bool = False, _state=None, _sign_progress=None,
     ):
         """Evaluate learned gates with Triple, preserving absolute complex phase.
 
         Stream shared signs when the entire sum cannot fit in one pass.
         max_sign_work optionally limits the total number of binary table
         entries processed across all sign passes and requested words.
+        one_shot permits approximate link projection when multiple passes
+        would otherwise be needed. Set return_info for projection details.
         An incomplete sum raises AmplitudesUnavailable.
         Positive max_bond values are equivalent. None disables approximate
         cancellations and learned sign corrections. pair_wires is ignored.
@@ -254,10 +256,21 @@ class LLMQuantumSimulator:
             if isinstance(plan, CoherentSigns):
                 # When local responses are cheap, finish all signs in one
                 # batched sweep and skip the phase-free sampler preview.
-                grouped = block_plan(self.model, reg, learned=max_bond is not None, alternative=plan)
+                grouped = block_plan(self.model, reg, learned=max_bond is not None,
+                                     alternative=plan, one_shot=one_shot)
                 if grouped is not None:
+                    if grouped.phase_basis:
+                        info["unprojected_passes"] = info.get("unprojected_passes", 0) + plan.term_count
+                        info["projected_crossings"] = info.get("projected_crossings", 0) + grouped.projected_crossings
+                        info["resolved_crossings"] = info.get("resolved_crossings", 0) + grouped.resolved_crossings
+                        info["resolution_bound"] = info.get("resolution_bound", 0.) + grouped.resolution_bound
+                        info["independent_signs"] = info.get("independent_signs", 0) + grouped.independent_signs
                     plan = grouped
                     info["block_readout"] = True
+                elif one_shot and plan.term_count > 1:
+                    if max_bond is None:
+                        raise AmplitudesUnavailable("A single pass needs projection, disabled by max_bond=None.")
+                    raise AmplitudesUnavailable("No one-pass Triple projection fits the workspace.")
                 del grouped
             readers.append((wires, plan))
             if hasattr(plan, "sign_width"):
@@ -277,7 +290,10 @@ class LLMQuantumSimulator:
                 info["cancelled_cz_pairs"] = info.get("cancelled_cz_pairs", 0) + plan.cancelled_cz_pairs
             if getattr(plan, "regroup_error_bound", 0.):
                 info["regroup_error_bound"] = info.get("regroup_error_bound", 0.) + plan.regroup_error_bound
-        if not return_info and "correction_width" in info:
+        if not return_info and info.get("projected_crossings"):
+            warnings.warn("Triple used one-pass link projection. Amplitude accuracy is unknown.",
+                          RuntimeWarning, stacklevel=2)
+        elif not return_info and "correction_width" in info:
             warnings.warn("Triple used learned sign corrections. Amplitude accuracy is unknown.",
                           RuntimeWarning, stacklevel=2)
         elif not return_info and "fit_error" in info:
@@ -292,6 +308,9 @@ class LLMQuantumSimulator:
         # Let grouped readers see related words before splitting the batch.
         if len(readers) == 1:
             chunk = max(chunk, getattr(readers[0][1], "query_batch", 0))
+        if "projected_crossings" in info:
+            chunk = min(chunk, *(r.batch for _, r in readers if getattr(r, "phase_basis", False)))
+            info["projection_batches"] = (len(bitstrings) + chunk - 1) // chunk
         for start in range(0, len(bitstrings), chunk):
             words = bitstrings[start:start + chunk]
             digits = np.frombuffer("".join(words).encode("ascii"), dtype=np.uint8)

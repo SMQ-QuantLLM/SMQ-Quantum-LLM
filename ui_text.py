@@ -4,8 +4,8 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
-    "Neural estimates stream the complex sum. While it runs, Triple can estimate |ψ| "
-    "from the sampling model. Stop the sum at any time to keep the shots."
+    "One-pass projection can approximate interactions when the sum needs multiple passes. "
+    "Accuracy may be low. Turn it off to stream the full sum with a provisional |ψ| preview."
 )
 
 ZH_CN = {
@@ -53,11 +53,15 @@ ZH_CN = {
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     SAMPLING_TIP: (
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
-        "神经网络以流式方式进行复数求和。计算期间，Triple 可以通过采样模型估算 |ψ|。"
-        "可随时停止求和并保留采样结果。"
+        "若完整求和需要多次计算，单次投影会近似处理部分相互作用，精度可能较低。"
+        "关闭此选项可流式计算完整的和，并预览临时的 |ψ| 估算值。"
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",
+    "One-pass projection": "单次投影",
+    "One-pass projection · {:,} crossings approximated · Accuracy unknown":
+        "单次投影 · 已近似处理 {:,} 个交叉点 · 精度未知",
+    "{:,} independent signs · Batches processed {:,}": "{:,} 个独立符号 · 已处理 {:,} 个批次",
     "Triple summed all signs in wire groups": "Triple 已按量子比特分组完成全部符号求和",
     "Stop amplitude sum": "停止振幅求和",
     "Stopping complex sum…": "正在停止复数求和…",

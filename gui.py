@@ -359,7 +359,7 @@ class _StudioJobs:
         threading.Thread(target=work, daemon=True).start()
 
     def _start_execution(self, qasm, sim, ck, shots, temp, seed, top, compare,
-                         triple_moments=None, *, neural_amplitudes=False):
+                         triple_moments=None, *, neural_amplitudes=False, one_shot=False):
         stop = self._stop_amplitudes = threading.Event()
 
         def work() -> None:
@@ -515,7 +515,7 @@ class _StudioJobs:
                         try:
                             amp_map, info = sim.neural_amplitudes_for_bitstrings(
                                 qc, words, n, return_info=True, _state=state,
-                                _sign_progress=sign_progress,
+                                _sign_progress=sign_progress, one_shot=one_shot,
                             )
                         except InterruptedError:
                             amp_map = None
@@ -530,11 +530,18 @@ class _StudioJobs:
                                 notes.pop(0)
                             res["neural_info"] = info
                             details = ["Neural amplitude estimates"]
-                            if info.get("block_readout"):
+                            if info.get("projected_crossings"):
+                                details.append(Message(
+                                    "One-pass projection · {:,} crossings approximated · Accuracy unknown",
+                                    info["projected_crossings"]))
+                            elif info.get("block_readout"):
                                 details.append("Triple summed all signs in wire groups")
                             if info.get("sign_passes", 0) > 1:
                                 details.append(Message("Triple streamed {:,} sign passes", info["sign_passes"]))
-                            if "correction_width" in info:
+                            if info.get("projected_crossings"):
+                                details.append(Message("{:,} independent signs · Batches processed {:,}",
+                                                       info["independent_signs"], info["projection_batches"]))
+                            elif "correction_width" in info:
                                 details.append(Message(
                                     "Triple learned sign corrections · Peak width {} · Amplitude accuracy unknown",
                                     info["correction_width"]))
@@ -1060,9 +1067,14 @@ class SMQLLMGuiApp(_StudioJobs):
         self.compare.pack(side="left")
         self.var_neural_amps = tk.BooleanVar(value=False)
         self.neural_amps = ttk.Checkbutton(
-            options, text="Neural amplitude estimates", variable=self.var_neural_amps, state="disabled"
+            options, text="Neural amplitude estimates", variable=self.var_neural_amps,
+            state="disabled", command=self._sampling_changed
         )
         self.neural_amps.pack(side="left", padx=12)
+        self.var_one_shot = tk.BooleanVar(value=True)
+        self.one_shot = ttk.Checkbutton(options, text="One-pass projection",
+                                        variable=self.var_one_shot, state="disabled")
+        self.one_shot.pack(side="left", padx=(0, 12))
         ttk.Label(options, text=SAMPLING_TIP, style="Muted.TLabel", wraplength=510).pack(side="left")
         self.btn_parse = ttk.Button(ctrl, text="Validate QASM", command=self.validate_qasm)
         self.btn_parse.grid(row=0, column=col + 1, **pad)
@@ -1307,6 +1319,8 @@ class SMQLLMGuiApp(_StudioJobs):
         triple = tuple(SAMPLING_MODES.values())[self.sampling.current()] is not None
         self.compare.configure(state="disabled" if self.busy or triple else "normal")
         self.neural_amps.configure(state="disabled" if self.busy or not triple else "normal")
+        enabled = triple and self.var_neural_amps.get() and not self.busy
+        self.one_shot.configure(state="normal" if enabled else "disabled")
         caption = "▶ Sample & Show Amplitudes" if triple else "▶ Evolve & Compute Amplitudes"
         self.btn_run.configure(text=self.ui("Stop amplitude sum" if self.busy == "summing" else caption))
 
@@ -1400,7 +1414,7 @@ class SMQLLMGuiApp(_StudioJobs):
         self._set_busy(True, "Evolving quantum circuit via O(log G) neural scan ...")
 
         self._start_execution(qasm, sim, ck, shots, temp, seed, top, compare, triple_moments=order,
-                              neural_amplitudes=self.var_neural_amps.get())
+                              neural_amplitudes=self.var_neural_amps.get(), one_shot=self.var_one_shot.get())
 
     # ------------------------------------------------------------------ Polling & Display
     def _poll(self) -> None:
