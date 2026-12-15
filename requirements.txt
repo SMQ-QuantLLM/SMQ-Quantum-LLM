@@ -1,0 +1,6 @@
+# Simulation and training
+numpy>=2.0
+torch>=2.6
+
+# Studio desktop interface
+PyQt5>=5.15
