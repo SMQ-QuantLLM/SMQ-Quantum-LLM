@@ -262,6 +262,9 @@ class LLMQuantumSimulator:
                     if grouped.phase_basis:
                         info["unprojected_passes"] = info.get("unprojected_passes", 0) + plan.term_count
                         info["projected_crossings"] = info.get("projected_crossings", 0) + grouped.projected_crossings
+                        if getattr(grouped, "projected_cz_pairs", 0):
+                            info["projected_cz_pairs"] = info.get("projected_cz_pairs", 0) + grouped.projected_cz_pairs
+                            info["pair_projection_bound"] = info.get("pair_projection_bound", 0.) + grouped.pair_projection_bound
                         info["resolved_crossings"] = info.get("resolved_crossings", 0) + grouped.resolved_crossings
                         info["resolution_bound"] = info.get("resolution_bound", 0.) + grouped.resolution_bound
                         info["independent_signs"] = info.get("independent_signs", 0) + grouped.independent_signs

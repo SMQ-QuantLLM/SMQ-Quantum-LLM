@@ -11,6 +11,93 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .triple_parity import _MAX_LOG_ERROR
+
+
+# Smallest tested radius that recovered the complex reference in
+# work/rcs_depth20. Only balanced mixers close to the pi/4 grid qualify.
+_MIXER_RADIUS = 2 * float(np.finfo(np.float32).eps)
+
+
+def _fit_mixer(matrix):
+    turns = np.rint(np.angle(matrix) * (4 / np.pi))
+    # The two rows of the candidate must be orthogonal.
+    if (turns[0, 0] + turns[1, 1] - turns[0, 1] - turns[1, 0]) % 8 != 4:
+        return matrix, 0.
+    fitted = np.exp(.25j * np.pi * turns) / np.sqrt(2.)
+    error = float(np.linalg.norm(matrix - fitted))
+    return (fitted, error) if error <= _MIXER_RADIUS else (matrix, 0.)
+
+
+def _fit_permutation(matrix):
+    """Fit X**flip times a diagonal unitary, retaining both complex phases."""
+    flip = int(abs(matrix[1, 0]) > abs(matrix[0, 0]))
+    values = (matrix[::-1] if flip else matrix).diagonal()
+    if min(abs(values)) < .5:
+        return None
+    fitted = np.diag(values / abs(values))
+    if flip:
+        fitted = fitted[::-1]
+    error = float(np.linalg.norm(matrix - fitted))
+    return (fitted, flip, error) if error <= 1e-6 else None
+
+
+def _project_pairs(n, ops):
+    """Project matched CZs jointly, before replacing individual crossings.
+
+    Each wire carries its local product since the last open crossing.
+    Only a CZ at the top of both stacks can close, in either wire order.
+    """
+    stacks = [[] for _ in range(n)]
+    identity = np.eye(2, dtype=complex)
+    local = [identity] * n
+    opened = {}
+    mixers = {}
+    phase, pairs, bound = 1., 0, 0.
+    for i, (a, b, op) in enumerate(ops):
+        if b < 0:
+            # Predicted operators are interned. Charge every occurrence.
+            if id(op) not in mixers:
+                mixers[id(op)] = _fit_mixer(op)
+            matrix, error = mixers[id(op)]
+            local[a] = matrix @ local[a]
+            bound += error
+            continue
+        if stacks[a] and stacks[b] and stacks[a][-1] == stacks[b][-1]:
+            left, right, u, v = opened[stacks[a][-1]]
+            first, second = _fit_permutation(local[left]), _fit_permutation(local[right])
+            if first is not None and second is not None:
+                x, flip_x, dx = first
+                y, flip_y, dy = second
+                # (-1)^(ab + (a xor x)(b xor y)) = (-1)^(ay + bx + xy).
+                # A flip acts on the other input's column. Two flips also
+                # change the global sign, which matters for amplitudes.
+                if flip_y:
+                    x[:, 1] *= -1
+                if flip_x:
+                    y[:, 1] *= -1
+                if flip_x and flip_y:
+                    phase = -phase
+                local[left], local[right] = x @ u, y @ v
+                del opened[stacks[a].pop()]
+                stacks[b].pop()
+                pairs += 1
+                bound += dx + dy
+                continue
+        opened[i] = a, b, local[a], local[b]
+        stacks[a].append(i)
+        stacks[b].append(i)
+        local[a] = local[b] = identity
+
+    if not pairs or bound > np.expm1(_MAX_LOG_ERROR):
+        return None
+    # CZ scalar phases have already been extracted by _split_output.
+    remaining = []
+    for a, b, u, v in opened.values():
+        remaining.extend(((a, -1, u), (b, -1, v), (a, b, 1.)))
+    remaining.extend((q, -1, matrix) for q, matrix in enumerate(local))
+    return remaining, phase, pairs, bound
+
 
 def _pairs(n, links):
     """Keep frequent interactions internal, with deterministic tie breaking."""
@@ -685,6 +772,18 @@ def compile_blocks(n, ops, phase, output_cz, space, work, *, phase_basis=False,
         return BlockReadout(best, phase, output_cz, space, phase_basis=phase_basis)
     if projection_work is None:
         return None
+
+    # Accept the joint projection only when the remaining signs can be
+    # summed in full. Disabling further projection also bounds the retry.
+    paired = _project_pairs(n, ops)
+    if paired is not None:
+        reduced, sign, pairs, bound = paired
+        plan = compile_blocks(n, reduced, phase * sign, output_cz, space, work,
+                              phase_basis=True, cycles=cycles)
+        if plan is not None:
+            plan.projected_cz_pairs = pairs
+            plan.pair_projection_bound = bound
+            return plan
 
     # Increase the projection allowance with interaction depth. Keep
     # independent signs ahead of cached responses when space is tight.
