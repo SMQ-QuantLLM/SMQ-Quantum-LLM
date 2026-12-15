@@ -35,6 +35,7 @@ class ModelConfig:
     max_qubits: int = 120
     n_branches: int = 64        # spinor slots per interacting register
     n_scan_passes: int = 1      # parallel Picard scan passes for multi-hop latent state h
+    triple_correction: bool = False  # trained only for the optional amplitude readout
 
 
 SpinorState = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -911,6 +912,9 @@ class QuantumLLM(nn.Module):
         nn.init.zeros_(self.readout_head.bias)
         nn.init.zeros_(self.obs_head[-1].weight)
         nn.init.zeros_(self.obs_head[-1].bias)
+        if cfg.triple_correction:
+            from .triple_correction import SignCorrection
+            self.triple_correction = SignCorrection()
 
     @staticmethod
     def _init(m: nn.Module) -> None:

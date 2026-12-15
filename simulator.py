@@ -214,7 +214,8 @@ class LLMQuantumSimulator:
 
         Use a direct map or a coherent parity sum. For sums that exceed the
         workspace, max_bond bounds extra parity assignments in the estimate.
-        None disables projection. pair_wires is accepted for compatibility.
+        None disables projection. Correction checkpoints can replace a projected
+        plan with learned sign responses. pair_wires is accepted for compatibility.
         """
         info = {"max_bond": max_bond, "truncations": 0, "paired_sites": 0, "method": "triple"}
         if not bitstrings:
@@ -245,6 +246,15 @@ class LLMQuantumSimulator:
                 readers.append((wires, reg))
                 continue
             plan = reg.neural_amplitude_plan(max_bond)
+            head = getattr(self.model, "triple_correction", None)
+            if head is not None and getattr(plan, "projected_rotations", 0):
+                from .triple_correction import corrected_signs
+                corrected = corrected_signs(head, reg, plan)
+                if corrected is not None:
+                    readers.append((wires, corrected))
+                    info["avoided_projections"] = info.get("avoided_projections", 0) + plan.projected_rotations
+                    info["correction_width"] = max(info.get("correction_width", 0), corrected.peak)
+                    continue
             readers.append((wires, plan))
             info["fit_error"] = max(info.get("fit_error", 0.), plan.error)
             if getattr(plan, "projected_rotations", 0):
@@ -253,6 +263,9 @@ class LLMQuantumSimulator:
         if not return_info and "projected_rotations" in info:
             warnings.warn(f"Triple approximated {info['projected_rotations']} rotations. "
                           "Amplitude accuracy is unknown.", RuntimeWarning, stacklevel=2)
+        elif not return_info and "avoided_projections" in info:
+            warnings.warn("Triple used learned sign corrections. Amplitude accuracy is unknown.",
+                          RuntimeWarning, stacklevel=2)
         elif not return_info and "fit_error" in info:
             warnings.warn("Triple amplitudes use fitted operators. Estimated maximum per-register "
                           f"relative operator error bound {info['fit_error']:.3g}.", RuntimeWarning, stacklevel=2)

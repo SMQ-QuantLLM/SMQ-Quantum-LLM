@@ -492,6 +492,10 @@ class _StudioJobs:
                                 details.append(Message(
                                     "Triple projected {:,} of {:,} rotations · Amplitude accuracy unknown",
                                     info["projected_rotations"], info["total_rotations"]))
+                            elif "correction_width" in info:
+                                details.append(Message(
+                                    "Triple learned sign corrections · Peak width {} · Amplitude accuracy unknown",
+                                    info["correction_width"]))
                             elif "fit_error" in info:
                                 details.append(Message("Triple parity sum · Max per-register operator error bound {:.3g}",
                                                        info["fit_error"]))

@@ -228,6 +228,8 @@ ZH_CN = {
     "{} local distributions projected onto the probability simplex": "已将 {} 个局部分布投影到概率单纯形",
     "Estimating complex amplitudes with the neural network …": "正在使用神经网络估算复振幅…",
     "Neural estimates unavailable": "无法获得神经网络估算值",
+    "Triple learned sign corrections · Peak width {} · Amplitude accuracy unknown":
+        "Triple 学习的符号修正 · 峰值宽度 {} · 振幅准确度未知",
     "Triple projected {:,} of {:,} rotations · Amplitude accuracy unknown":
         "Triple 投影了 {:,} 个旋转（共 {:,} 个）· 振幅准确度未知",
     "Triple parity sum · Max per-register operator error bound {:.3g}":
