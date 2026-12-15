@@ -258,6 +258,8 @@ class LLMQuantumSimulator:
                     continue
             readers.append((wires, plan))
             info["fit_error"] = max(info.get("fit_error", 0.), plan.error)
+            if getattr(plan, "cancelled_cz_pairs", 0):
+                info["cancelled_cz_pairs"] = info.get("cancelled_cz_pairs", 0) + plan.cancelled_cz_pairs
             if getattr(plan, "regroup_error_bound", 0.):
                 info["regroup_error_bound"] = info.get("regroup_error_bound", 0.) + plan.regroup_error_bound
             if getattr(plan, "projected_rotations", 0):

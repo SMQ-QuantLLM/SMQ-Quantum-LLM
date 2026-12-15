@@ -6,14 +6,17 @@ including the complex phase of every selected rotation and Pauli product.
 """
 
 from itertools import chain
-from math import cos, log, pi, remainder, sin, sqrt
+from math import cos, expm1, log, pi, remainder, sin, sqrt
 
 import numpy as np
 import torch
 
-from .tetrahedron import _bits
+from .tetrahedron import TetrahedralMap, _bits
 from .triple_interference import _indices, _schedule, _TooWide, _xor
-from .triple_parity import _commute, _mul, _pivots, _rotate, _signed_groups, _Unsupported, stream_workspace
+from .triple_parity import (
+    _CZ, _H, _MAX_LOG_ERROR, _Unsupported, _commute, _decode, _diagonal, _mul,
+    _pivots, _rotate, _signed_groups, stream_workspace,
+)
 from .vertex_field import _min_degree
 
 
@@ -141,7 +144,10 @@ def _anchor(n, gates):
 def _regroup(packets, *, allow_rounding):
     """Bring cancelling rotations together across the original wire clocks."""
     layers, masks = [], []
-    for item in chain.from_iterable(packets):
+    # Each packet commutes internally. Give equal-priority rotations a
+    # reproducible order before elimination chooses independent directions.
+    # Preserve all boundaries across which commutation is not established.
+    for item in chain.from_iterable(map(sorted, packets)):
         (x, z, _), _ = item
         i = len(layers)
         while i:
@@ -548,6 +554,100 @@ class AmplitudePlan:
                 torch.tensor(phases, device=bits.device, dtype=torch.complex128))
 
 
+def _cancel_cz(n, stream, available, fit_error):
+    """Close matching CZs around diagonal local products before projection.
+
+    Each wire records its last unclosed interaction and the local operator
+    leading into it. A pair can close only at the top of *both* wires.
+    The residual of fitting each intervening product to a diagonal unitary
+    is charged to the operator error, including for nested cancellations.
+    """
+    count = len(stream.wiring) // 3
+    reserve = 256 * (count + n)
+    if reserve >= available:
+        return None
+    # Reuse the same fitted unitaries as the Pauli frame, including phases.
+    local = []
+    for op in stream.operators:
+        steps, _, phase = _decode(op.numpy(), expand=True)
+        if len(op) == 4:
+            if steps != [('CZ', 0)]:
+                return None
+            local.append(phase)
+        else:
+            unitary = np.eye(2)
+            for gate, power in steps:
+                factor = _H if gate == 'H' else _diagonal(power / 2 if gate == 'S' else power)
+                unitary = factor @ unitary
+            local.append(phase * unitary)
+
+    stacks = [[] for _ in range(n)]
+    pending = [np.eye(2)] * n
+    edges = {}
+    phase, closed = 1., 0
+    wires = iter(stream.wiring)
+    for idx, (a, b, k) in enumerate(zip(wires, wires, wires, strict=True)):
+        if b < 0:
+            pending[a] = local[k] @ pending[a]
+            continue
+        phase *= local[k]
+        if (stacks[a] and stacks[b] and stacks[a][-1] == stacks[b][-1]
+                and max(abs(pending[a][0, 1]), abs(pending[b][0, 1])) <= 1e-6):
+            left, right, u, v = edges.pop(stacks[a][-1])
+            for q, before in ((left, u), (right, v)):
+                stacks[q].pop()
+                diag = pending[q].diagonal()
+                fitted = np.diag(diag / abs(diag))
+                # Frobenius norm bounds the change to the full unitary.
+                fit_error += float(np.linalg.norm(pending[q] - fitted))
+                pending[q] = fitted @ before
+            if fit_error > expm1(_MAX_LOG_ERROR):
+                return None
+            closed += 1
+        else:
+            edges[idx] = a, b, pending[a], pending[b]
+            stacks[a].append(idx)
+            stacks[b].append(idx)
+            pending[a] = pending[b] = np.eye(2)
+    if not closed:
+        return None
+
+    if not edges:
+        # All remaining operators are local. Preserve both amplitudes of
+        # every wire, even if neither is close to a computational basis state.
+        plan = TetrahedralMap(n, np.stack([u[:, 0] for u in pending]))
+        plan.phase = phase
+        plan.finish()
+        if plan.nbytes > available - reserve:
+            return None
+    else:
+        # Replay surviving interactions in order, including the local maps
+        # preceding each endpoint. Accept only a coherent sum of this frame.
+        operators, wiring = [_CZ], []
+        def emit(q, u):
+            wiring.append((q, -1, len(operators)))
+            operators.append(u)
+        for a, b, u, v in edges.values():
+            emit(a, u)
+            emit(b, v)
+            wiring.append((a, b, 0))
+        for q, u in enumerate(pending):
+            emit(q, u)
+        frame = {}
+        try:
+            zs, packets, residual = _rotate(n, wiring, operators, frame=frame, expand=True)
+            fit_error += residual
+            if fit_error > expm1(_MAX_LOG_ERROR):
+                return None
+            frame['phase'] *= phase
+            plan = AmplitudePlan(zs, packets, available=available - reserve, **frame)
+        except (_Unsupported, _TooWide):
+            return None
+    plan.cancelled_cz_pairs = closed
+    plan.error = fit_error
+    return plan
+
+
 def _regrouped_plan(zs, packets, available, frame, max_bond):
     """Retry both coherent sums after regrouping, then project if permitted."""
     layers, bound = _regroup(packets, allow_rounding=max_bond is not None)
@@ -590,6 +690,10 @@ def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None):
             try:
                 plan = AmplitudePlan(zs, packets, available=available, fold=True, **frame)
             except _TooWide:
+                if max_bond is not None:
+                    reduced = _cancel_cz(n, stream, available, error)
+                    if reduced is not None:
+                        return reduced
                 plan = _regrouped_plan(zs, packets, available, frame, max_bond)
             plan.error = error
             return plan

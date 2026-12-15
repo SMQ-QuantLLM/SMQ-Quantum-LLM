@@ -142,6 +142,14 @@ def _order(nodes, stride, fields, space):
         return col, row, i if col % 2 else -i
 
     orders = [sorted(range(count), key=by_wire), _min_degree(scopes, count, limit)]
+    if stride > 1:
+        # Close horizontal interactions within a column pair before moving
+        # to the next row. Only signs crossing that cut need to stay live.
+        def by_pair(i):
+            row, col = divmod(nodes[i], stride)
+            return col // 2, row, col, -i if col % 2 else i
+
+        orders.append(sorted(range(count), key=by_pair))
     if count < 512:
         orders.append(_min_degree(scopes, count, limit, fill=True))
     best, cost = None, float('inf')
