@@ -1,3 +1,5 @@
+Apache 2.0
+
 # SMQ-Quantum-LLM
 
 <img width="1904" height="1011" alt="image" src="https://github.com/user-attachments/assets/f97966d4-f1b2-4ed6-975c-255a16a46bd6" />
