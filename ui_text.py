@@ -4,8 +4,8 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
-    "Neural estimates use Triple parity sums of learned gates. For wide sums, Triple may "
-    "project rotations onto Pauli operations. The accuracy of these estimates is unknown."
+    "Neural estimates stream complete interference sums of learned gates. "
+    "Studio keeps the shots if the sum exceeds its work limit."
 )
 
 ZH_CN = {
@@ -53,8 +53,8 @@ ZH_CN = {
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     SAMPLING_TIP: (
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
-        "神经网络振幅估算使用 Triple 对已学习的量子门进行奇偶求和。求和规模过大时，"
-        "Triple 可能将旋转投影为泡利操作，此时估算的准确度未知。"
+        "神经网络振幅估算以流式方式对已学习的量子门进行完整的干涉求和。"
+        "若计算量超出上限，仍会保留采样结果。"
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",
@@ -228,10 +228,13 @@ ZH_CN = {
     "{} local distributions projected onto the probability simplex": "已将 {} 个局部分布投影到概率单纯形",
     "Estimating complex amplitudes with the neural network …": "正在使用神经网络估算复振幅…",
     "Neural estimates unavailable": "无法获得神经网络估算值",
+    "Triple streamed {:,} sign passes": "Triple 分 {:,} 次流式计算符号求和",
+    "Triple sign sum exceeds the requested work limit. Use triple_sign_plan to read individual contributions.":
+        "Triple 符号求和超出计算量上限。可使用 triple_sign_plan 读取单项贡献。",
     "Triple learned sign corrections · Peak width {} · Amplitude accuracy unknown":
         "Triple 学习的符号修正 · 峰值宽度 {} · 振幅准确度未知",
-    "Triple projected {:,} of {:,} rotations · Amplitude accuracy unknown":
-        "Triple 投影了 {:,} 个旋转（共 {:,} 个）· 振幅准确度未知",
+    "Triple parity sum exceeds the workspace. No complete amplitude is available.":
+        "Triple 奇偶求和超出工作空间，无法提供完整的振幅。",
     "Triple parity sum · Max per-register operator error bound {:.3g}":
         "Triple 奇偶求和 · 各寄存器算符误差上界的最大值为 {:.3g}",
     "Triple regrouping · Additional rounding error ≤ {:.3g}":

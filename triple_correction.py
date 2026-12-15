@@ -1,14 +1,16 @@
-"""Optional learned interference corrections at Triple's binary sign junctions."""
+"""Stream Triple interference sums with optional learned sign corrections."""
 
-from math import pi
+from itertools import chain
+from math import expm1, log1p, pi, prod
+from operator import index as integer
 
 import numpy as np
 import torch
 from torch import nn
 
-from .triple_interference import _indices, _schedule, _TooWide
-from .triple_parity import _decode, _H, _Unsupported
-from .vertex_field import _min_degree
+from .triple_interference import _TooWide
+from .triple_parity import _decode, _diagonal, _H, _MAX_LOG_ERROR, _Unsupported
+from .vertex_field import _min_degree, _schedule
 
 
 class SignCorrection(nn.Module):
@@ -23,7 +25,7 @@ class SignCorrection(nn.Module):
         self.mix = nn.Linear(4, 4, bias=False, dtype=torch.float64)
         nn.init.zeros_(self.mix.weight)
 
-    def forward(self, projected, offsets):
+    def forward(self, reference, offsets):
         x = torch.cat((offsets.sin(), offsets.cos() - 1), -1)
         delta = self.mix(x)
         top = 1 + torch.complex(delta[..., :2], delta[..., 2:])
@@ -31,31 +33,31 @@ class SignCorrection(nn.Module):
         # corners by conjugate phases. Preserve its norm and global phase.
         top = torch.where(top.abs() > 1e-15, top, 1.)
         top = top / top.abs()
-        return projected * torch.stack((top, top.flip(-1).conj()), -2)
+        return reference * torch.stack((top, top.flip(-1).conj()), -2)
 
 
 def junction_inputs(matrix):
-    """Rounded mixer and the two phase offsets on its upper incoming paths."""
+    """Encode a mixer as a reference and both phase offsets for the trained head."""
     steps, _, scalar = _decode(matrix)
     if len(steps) != 3 or steps[1][0] != "H":
         return None
-    projected = scalar * _H
+    reference = scalar * _H
     errors = []
     for k, (gate, angle) in enumerate(steps[::2]):
         turns = angle / 2 if gate == "S" else round(angle)
         error = 0. if gate == "S" else pi * (angle - turns) / 2
         errors.append(error)
-        projected *= np.exp(1j * error)
+        reference *= np.exp(1j * error)
         if k == 0:
-            projected[:, 1] *= np.exp(1j * pi * turns)
+            reference[:, 1] *= np.exp(1j * pi * turns)
         else:
-            projected[1, :] *= np.exp(1j * pi * turns)
+            reference[1, :] *= np.exp(1j * pi * turns)
     before, after = errors
-    return projected, (-before - after, before - after)
+    return reference, (-before - after, before - after)
 
 
 def _operators(head, stream):
-    """Recover local responses from the unrounded neural stream, before Pauli projection."""
+    """Keep both offsets of every learned mixer when computing its response."""
     local, inputs = [], []
     for op in stream.operators:
         matrix = op.numpy()
@@ -73,37 +75,53 @@ def _operators(head, stream):
     if not inputs:
         raise _Unsupported('No mixer')
     device = head.mix.weight.device
-    projected, offsets = (torch.as_tensor(np.stack(xs), device=device) for xs in zip(*inputs))
-    responses = iter(head(projected, offsets).detach().cpu().numpy())
+    reference, offsets = (torch.as_tensor(np.stack(xs), device=device) for xs in zip(*inputs))
+    responses = iter(head(reference, offsets).detach().cpu().numpy())
     return [next(responses) if x is None else x for x in local]
 
 
-def _field(n, stream, local):
+def _fitted_ops(wiring, rules):
+    """Express fitted interactions in the sign basis, including reversed CX."""
+    for a, b, k in wiring:
+        steps, _, phase = rules[k]
+        for gate, power in steps:
+            if gate == 'CZ':
+                yield a, b, phase
+            elif gate in ('CX', 'CX_REVERSE'):
+                control, target = (a, b) if gate == 'CX' else (b, a)
+                yield target, -1, _H
+                yield control, target, phase
+                yield target, -1, _H
+            else:
+                local = _H if gate == 'H' else _diagonal(power / 2 if gate == 'S' else power)
+                yield b if gate == 'D_SECOND' else a, -1, phase * local
+            phase = 1.
+
+
+def _field(n, ops):
     # A CZ shares the wire signs immediately before and after it. Between
     # junctions all histories on a wire can be merged into a 2x2 response.
     # Final CZs have known signs once the word is given.
-    wires = iter(stream.wiring)
-    ops = list(zip(wires, wires, wires, strict=True))
     mixing, output_cz, internal = set(), [], []
     phase = 1.
-    for a, b, k in reversed(ops):
+    for a, b, op in reversed(ops):
         if b < 0:
             mixing.add(a)
         else:
-            phase *= local[k]
+            phase *= op
             if a not in mixing and b not in mixing:
                 output_cz.append((a, b))
                 continue
-        internal.append((a, b, k))
+        internal.append((a, b, op))
 
     nodes, fields, endpoints = [], [], []
     wire = [None] * n
     response = [np.eye(2, dtype=complex)] * n
     cz = np.array([1., 1., 1., -1.])
     stride = 1
-    for a, b, k in reversed(internal):
+    for a, b, op in reversed(internal):
         if b < 0:
-            response[a] = local[k] @ response[a]
+            response[a] = op @ response[a]
             continue
         stride = max(stride, abs(b - a))
         for q in (a, b):
@@ -126,148 +144,281 @@ def _field(n, stream, local):
 
 
 def _order(nodes, stride, fields, space):
-    """Reuse Triple's parity planner. Never slice or enumerate a wide boundary."""
+    """Find a low-work schedule. Fix shared signs only if a full pass won't fit."""
     count = len(nodes)
-    if not count:
+    limit = (max(space, 0) // 8).bit_length() - 1
+    if limit < 1:
         raise _TooWide
+    if not count:
+        return [], [], [], 0, 0, (), 0
     scopes = [scope for scope, _ in fields]
-    # Keep the total index cache linear in the number of junctions and
-    # reject wide plans before allocating any arrays indexed by signs.
-    budget = min(space, count * (128 << 10))
-    limit = (budget // 128).bit_length()
-    # Follow adjacent wires across a regular layout, reversing the local
-    # order on alternating columns. Compare with a layout-free order.
+
     def by_wire(i):
         row, col = divmod(nodes[i], stride)
         return col, row, i if col % 2 else -i
 
-    orders = [sorted(range(count), key=by_wire), _min_degree(scopes, count, limit)]
-    if stride > 1:
-        # Close horizontal interactions within a column pair before moving
-        # to the next row. Only signs crossing that cut need to stay live.
-        def by_pair(i):
-            row, col = divmod(nodes[i], stride)
-            return col // 2, row, col, -i if col % 2 else i
+    def by_pair(i):
+        row, col = divmod(nodes[i], stride)
+        return col // 2, row, col, -i if col % 2 else i
 
-        orders.append(sorted(range(count), key=by_pair))
+    best, cost = None, None
+
+    def consider(order, cuts=()):
+        nonlocal best, cost
+        if not order or (cost is not None and len(order) << len(cuts) >= cost):
+            return
+        fixed = set(cuts)
+        free = [tuple(x for x in s if x not in fixed) for s in scopes] if fixed else scopes
+        result = _schedule(free, order, limit)
+        if result is None:
+            return
+        work, width_size, code, permutations = result
+        if cost is not None and work << len(cuts) >= cost:
+            return
+        live = peak = 0
+        sizes, depths, rescale = {}, {}, []
+        for i, inputs in enumerate(code, len(fields)):
+            # Sum the last (usually largest) factor directly into the
+            # outgoing table. Only earlier products need temporary arrays.
+            size = prod(map(max, zip(*(shape for _, shape in inputs))))
+            extra = 0
+            previous = 0
+            shape = inputs[0][1]
+            for _, other in inputs[1:-1]:
+                shape = tuple(map(max, shape, other))
+                product = 16 * prod(shape)
+                extra = max(extra, previous + product)
+                previous = product
+            # The outgoing table has half the entries. Its norm needs
+            # one temporary real array after releasing the product.
+            extra = max(extra, previous + 8 * size, 12 * size)
+            peak = max(peak, live + extra)
+            if peak > space:
+                return
+            depth = 1
+            for src, _ in inputs:
+                live -= sizes.pop(src, 0)
+                depth += depths.pop(src, 0)
+            rescale.append(size == 2 or depth >= 16)
+            if size > 2:
+                depths[i] = 0 if rescale[-1] else depth
+                sizes[i] = size * 8  # complex128, after summing one binary axis
+                live += sizes[i]
+        best = code, permutations, rescale, width_size.bit_length() - 2, peak, tuple(cuts), work
+        cost = work << len(cuts)
+
+    keys = (by_wire, by_pair) if stride > 1 else (by_wire,)
+    for key in keys:
+        consider(sorted(range(count), key=key))
+    cuts = []
+    order = _min_degree(scopes, count, limit, slices=cuts)
+    if not cuts:
+        consider(order)
     if count < 512:
-        orders.append(_min_degree(scopes, count, limit, fill=True))
-    best, cost = None, float('inf')
-    for order in orders:
-        if order is None:
-            continue
-        bit = {node: 1 << i for i, node in enumerate(order)}
-        weights = [(tuple(bit[j] for j in axes), None) for axes in scopes]
-        try:
-            code, _, _ = _schedule(weights, count, [], budget)
-        except _TooWide:
-            continue
-        # Constant factors are multiplied once, dynamic ones once per word.
-        size = sum((1 + sum(src >= 0 for src, _ in fs)) << w for w, fs in code)
-        storage = sum((1 + len(fs)) << w for w, fs in code)
-        if size < cost and 48 * storage <= space:
-            best, cost = code, size
+        consider(_min_degree(scopes, count, limit, fill=True))
+    if best is not None:
+        return best
+
+    # A sign fixed at a bottleneck has the same value in every incident
+    # factor. Lower the width if simultaneous live messages still don't fit.
+    for width in range(limit, 0, -1):
+        if width != limit:
+            cuts = []
+            order = _min_degree(scopes, count, width, slices=cuts)
+        consider(order, cuts)
+        if best is not None:
+            break
+
+    # On a grid, conditioning just one end of every link across a row
+    # boundary often uses far fewer bits than independent local cuts.
+    rows = [wire // stride for wire in nodes]
+    height = max(rows) + 1
+    if 1 < height <= stride:
+        for size in range(height - 1, 0, -1):
+            group = [r // size for r in rows]
+            fixed = {s[0] for s in scopes if len(s) == 2 and group[s[0]] != group[s[1]]}
+            if not fixed:
+                continue
+            free = [i for i in range(count) if i not in fixed]
+            for key in keys:
+                consider(sorted(free, key=lambda i: (group[i], *key(i))), sorted(fixed))
     if best is None:
         raise _TooWide
     return best
 
 
-class CorrectedSigns:
-    """Batched Triple parity sums with a learned complex response per sign."""
-    def __init__(self, field, space):
-        nodes, stride, fields, self.endpoints, self.cz, self.phase = field
-        code = _order(nodes, stride, fields, space)
-        self.peak = max(width for width, _ in code)
-        self.steps = []
-        self.nbytes = 0
-        live = peak = 0
-        sizes = {}
-        unscaled = {}
-        for i, (width, factors) in enumerate(code):
-            base = np.ones(2 << width, dtype=complex)
-            dynamic = []
-            for source, labels in factors:
-                index = _indices(labels, width).T.ravel()
-                if source >= 0:
-                    dynamic.append((source, index))
-                else:
-                    value = fields[~source][1]
-                    if isinstance(value, tuple):
-                        q, matrix = value
-                        dynamic.append((~q, matrix[:, index]))
-                    else:
-                        base *= value[index]
-            # Limit the number of unscaled products along *each* dependency
-            # chain, including at a join of two otherwise short chains.
-            depth = 1 + sum(unscaled.pop(src) for src, _ in dynamic if src >= 0)
-            rescale = not width or depth >= 16
-            self.steps.append((base, dynamic, rescale))
-            self.nbytes += base.nbytes + sum(x.nbytes for _, x in dynamic)
-            peak = max(peak, live + (128 << width))
-            for src, _ in dynamic:
-                if src >= 0:
-                    live -= sizes.pop(src)
-            if width:
-                unscaled[i] = 0 if rescale else depth
-                sizes[i] = 16 << width
-                live += sizes[i]
-        # Keep the batch of live sign histories cache-sized for wide layers.
-        self.batch = min(max(1, (16 << 20) // peak),
-                         (space - self.nbytes) // (peak + 128 * len(nodes)))
-        if self.batch < 1:
-            raise _TooWide
+class CoherentSigns:
+    """Stream one shared-sign assignment at a time in the original phase convention."""
 
-    def _read(self, bits):
-        rows = len(bits)
-        phase = np.full(rows, self.phase, dtype=complex)
-        logmag = np.zeros(rows)
+    def __init__(self, field, space, learned):
+        nodes, stride, fields, self.endpoints, self.cz, self.phase = field
+        self.n = len(self.endpoints) + sum(isinstance(v, tuple) for _, v in fields)
+        self.learned = learned
+        row_bytes = 64 * (self.n + 1)
+        (self.code, perms, self.rescale, self.sign_width, peak, cuts,
+         self.work_per_term) = _order(nodes, stride, fields, space - row_bytes)
+        self.cut_bits = len(cuts)
+        self.term_count = 1 << self.cut_bits
+        self.workspace_bytes = peak + row_bytes
+        self.batch = min(max(1, (16 << 20) // self.workspace_bytes), space // self.workspace_bytes)
+        self.data, self.inputs, self.sliced = [], [], []
+        scalars = set()
+        positions = {x: k for k, x in enumerate(cuts)}
+        for i, ((scope, value), perm) in enumerate(zip(fields, perms, strict=True)):
+            if isinstance(value, tuple):
+                self.inputs.append((i, *value))
+                self.data.append(None)
+            else:
+                # The first sign addresses the low bit in the stored weights.
+                self.data.append(value.reshape((2,) * len(scope), order='F'))
+            if any(x in positions for x in scope):
+                self.sliced.append((i, tuple(positions.get(x) for x in scope)))
+                if all(x in positions for x in scope):
+                    scalars.add(i)
+            elif len(scope) > 1:
+                self.data[i] = self.data[i].transpose(perm)
+
+        # _schedule puts fixed scalars in the first bucket. Read them
+        # separately so a long sequence cannot underflow in that product.
+        self.scalars = sorted(scalars)
+        if scalars:
+            self.code[0] = [(i, shape) for i, shape in self.code[0] if i not in scalars]
+
+    def _read(self, bits, index):
+        phase = np.full(len(bits), self.phase, dtype=complex)
+        logmag = np.zeros(len(bits))
         for a, b in self.cz:
             phase[bits[:, a] & bits[:, b]] *= -1
-        for q, values in self.endpoints:
-            phase *= values[bits[:, q].astype(np.intp)]
-        live = {}
-        for i, (base, dynamic, rescale) in enumerate(self.steps):
-            pair = base[:, None]
-            for src, index in dynamic:
-                if src < 0:
-                    pair = pair * index.T[:, bits[:, ~src].astype(np.intp)]
-                else:
-                    pair = pair * live.pop(src)[index]
-            out = pair[::2] + pair[1::2]
-            if rescale:
-                scale = np.max(abs(out), axis=0)
+        data = self.data.copy()
+        for i, q, matrix in self.inputs:
+            data[i] = matrix[bits[:, q].astype(np.intp)]
+        for i, positions in self.sliced:
+            # The remaining scope of a sliced binary factor is scalar or unary.
+            key = tuple(slice(None) if k is None else (index >> k) & 1 for k in positions)
+            data[i] = data[i][(Ellipsis,) + key]
+        factors = (values[bits[:, q].astype(np.intp)] for q, values in self.endpoints)
+        for k, value in enumerate(chain(factors, (data[i] for i in self.scalars)), 1):
+            phase *= value
+            if k % 32 == 0:
+                scale = abs(phase)
                 scale[scale == 0] = 1.
                 logmag += np.log(scale)
-                out /= scale
-            if len(out) == 1:
-                phase *= out[0]
+                phase /= scale
+        for inputs, rescale in zip(self.code, self.rescale, strict=True):
+            values = [data[i].reshape(-1, *shape) for i, shape in inputs]
+            for i, _ in inputs:
+                data[i] = None
+            if len(values) == 1:
+                out = values[0].sum(axis=1)
             else:
-                live[i] = out
+                # Fuse multiplication by the last message with the binary sum.
+                x = values[0]
+                for j in range(1, len(values) - 1):
+                    x = x * values[j]
+                out = np.einsum('bi...,bi...->b...', x, values[-1])
+                del x
+            del values
+            if rescale:
+                scale = np.max(abs(out.reshape(len(out), -1)), axis=1)
+                scale[scale == 0] = 1.
+                logmag += np.log(scale)
+                out /= scale.reshape((-1,) + (1,) * (out.ndim - 1))
+            if out.ndim == 1:
+                phase *= out
+                data.append(None)
+            else:
+                data.append(out)
+            del out
         mag = abs(phase)
         with np.errstate(divide='ignore'):
             return logmag + np.log(mag), phase / np.where(mag, mag, 1.)
 
+    def _sum(self, bits, start, stop):
+        if stop == start + 1:
+            return self._read(bits, start)
+        # Add complex contributions at a common running log scale. Preserve
+        # a compensation per query, including when a larger term arrives.
+        scale = np.full(len(bits), -np.inf)
+        total = np.zeros(len(bits), complex)
+        residual = np.zeros_like(total)
+        for index in range(start, stop):
+            logmag, phase = self._read(bits, index)
+            peak = np.maximum(scale, logmag)
+            base = np.where(np.isneginf(peak), 0., peak)
+            factor = np.exp(scale - base)
+            total *= factor
+            addend = phase * np.exp(logmag - base) - residual * factor
+            updated = total + addend
+            residual = (updated - total) - addend
+            total, scale = updated, peak
+        mag = abs(total)
+        with np.errstate(divide='ignore'):
+            return scale + np.log(mag), total / np.where(mag, mag, 1.)
+
+    def partial(self, word, start, stop):
+        """Sum [start, stop) on demand. Only the complete range gives an amplitude."""
+        start, stop = integer(start), integer(stop)
+        if not 0 <= start <= stop <= self.term_count:
+            raise ValueError("Invalid sign term range")
+        if len(word) != self.n or set(word) - {"0", "1"}:
+            raise ValueError("Expected one binary digit per qubit")
+        bits = np.frombuffer(word.encode("ascii"), np.uint8)[None] == ord("1")
+        logs, phases = self._sum(bits, start, stop)
+        return complex(np.exp(logs[0]) * phases[0])
+
+    def term(self, word, index):
+        """Recompute one weighted contribution without evaluating any earlier term."""
+        index = integer(index)
+        if not 0 <= index < self.term_count:
+            raise IndexError("Sign term index out of range")
+        return self.partial(word, index, index + 1)
+
+    def iter_terms(self, word, start=0, stop=None):
+        """Yield contributions lazily in index order, starting at any offset."""
+        start = integer(start)
+        stop = self.term_count if stop is None else integer(stop)
+        if not 0 <= start <= stop <= self.term_count:
+            raise ValueError("Invalid sign term range")
+        for index in range(start, stop):
+            yield self.term(word, index)
+
     def log_amplitudes(self, bits):
         rows = bits.detach().cpu().numpy().astype(bool)
-        logs, phases = zip(*(self._read(rows[i:i+self.batch]) for i in range(0, len(rows), self.batch)))
+        logs, phases = zip(*(self._sum(rows[i:i+self.batch], 0, self.term_count)
+                             for i in range(0, len(rows), self.batch)))
         return tuple(torch.as_tensor(np.concatenate(x), device=bits.device) for x in (logs, phases))
 
 
 @torch.no_grad()
-def corrected_signs(head, reg, projected):
-    """Decline unsupported operators and expensive sign schedules before execution."""
-    stream = reg.predicted_stream
-    if stream is None:
-        return None
-    space = reg.budget - reg.storage - projected.nbytes
-    count = len(stream.wiring) // 3
-    # Account for the input and packed parity masks during planning.
-    signs = 2 * sum(b >= 0 for b in stream.wiring[1::3])
-    reserve = 512 * (count + reg.n) + 4 * signs * ((signs + 7) // 8)
-    if space <= reserve:
+def coherent_signs(head, n, stream, available):
+    """Try a complete sum directly from the retained local matrices."""
+    # Charge the gate records and the small local factors separately
+    # from the large, short-lived sign messages.
+    if available <= 512 * (len(stream.wiring) // 3 + n):
         return None
     try:
-        local = _operators(head, stream)
-        return CorrectedSigns(_field(reg.n, stream, local), space - reserve)
+        rules = [_decode(op.numpy(), expand=True) for op in stream.operators]
+        error = sum(log1p(rules[k][1]) for k in stream.wiring[2::3])
+        if error > _MAX_LOG_ERROR:
+            return None
+        local = None
+        if head is not None:
+            try:
+                local = _operators(head, stream)
+            except _Unsupported:
+                pass
+        wires = iter(stream.wiring)
+        wiring = zip(wires, wires, wires, strict=True)
+        if local is None:
+            ops = list(_fitted_ops(wiring, rules))
+        else:
+            ops = [(a, b, local[k]) for a, b, k in wiring]
+        reserve = 512 * (len(ops) + n)
+        if available <= reserve:
+            return None
+        plan = CoherentSigns(_field(n, ops), available - reserve, local is not None)
+        plan.workspace_bytes += reserve
+        plan.error = expm1(error)
+        return plan
     except (_Unsupported, _TooWide):
         return None

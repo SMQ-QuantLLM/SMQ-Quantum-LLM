@@ -142,7 +142,7 @@ class TripleRegister(TensorRegister):
             self._moments = TripleMoments(field, moment_order, constraints=self._constraints)
         return self._moments
 
-    def neural_amplitude_plan(self, max_bond):
+    def neural_amplitude_plan(self, max_bond, *, correction=None):
         """Read only Triple parity plans. Never request a vertex-field sweep."""
         from .triple_amplitudes import AmplitudePlan, AmplitudesUnavailable, compile_amplitudes
 
@@ -155,10 +155,11 @@ class TripleRegister(TensorRegister):
             raise AmplitudesUnavailable("Triple has no retained gate stream for this amplitude query.")
         self._neural_plan = None
         plan = compile_amplitudes(self.n, stream, self.budget - self.storage,
-                                  neural=True, max_bond=max_bond)
+                                  neural=True, max_bond=max_bond, correction=correction)
         # Only standalone amplitude registers own a separate plan. Studio
         # must leave the sampler's workspace and complete sums untouched.
-        if self.geometry is None:
+        # Sign responses can depend on the current correction weights.
+        if self.geometry is None and not hasattr(plan, "sign_width"):
             self._neural_plan = max_bond, plan
         return plan
 

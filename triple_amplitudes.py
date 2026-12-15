@@ -266,7 +266,7 @@ def _factors(rotations, zs, word, frame, selectors):
     previous = [0] * len(zs)
     # Project each wire's history onto the free signs as we go. A dense
     # crossing then needs one XOR per wire, not one per prior rotation.
-    projected = [0] * len(zs)
+    free_masks = [0] * len(zs)
     for j in chain(range(m), (m + i for i in frame)):
         if j < m:
             (x, z, r), angle = rotations[j]
@@ -279,11 +279,11 @@ def _factors(rotations, zs, word, frame, selectors):
             output = 1 << (j - m)
         s *= 1j ** ((r + 2 * (word & z).bit_count()) % 4)
         crossing = _xor(z, previous)
-        axes = selectors[j], _xor(z, projected)
+        axes = selectors[j], _xor(z, free_masks)
         yield axes, (1 << j, crossing, output, np.array([c, s, c, -s], complex))
         for i in _bits(x):
             previous[i] |= 1 << j
-            projected[i] ^= selectors[j]
+            free_masks[i] ^= selectors[j]
 
 
 def _amplitude_schedule(weights, hidden, available):
@@ -350,67 +350,13 @@ def _flip_table(word, rotations, available):
     return [((x, 0, 0), 0.) for x in axes], weights
 
 
-def _project_rotations(zs, packets, assignments):
-    """Keep the full flip span and a bounded number of interfering choices.
-
-    Independent flips require no sum once the output is fixed. Prefer the
-    rotations farthest from a deterministic Pauli when extending the basis.
-    A projected rotation is a unitary on the whole register, so estimates
-    have a common normalization and phase across all requested outputs.
-    """
-    word, scalar, rotations = _reduce(packets)
-    basis = _pivots(x for x, _, _ in zs)
-    extra = int(assignments).bit_length() - 1
-    projected = set()
-    for i in sorted(range(len(rotations)), key=lambda i: -abs(remainder(rotations[i][1], 1.))):
-        (x, _, _), angle = rotations[i]
-        if not x or angle == round(angle):
-            continue
-        while x:
-            key = x.bit_length() - 1
-            if key not in basis:
-                basis[key] = x
-                break
-            x ^= basis[key]
-        else:
-            if extra:
-                extra -= 1
-            else:
-                projected.add(i)
-
-    # Move the deterministic Pauli product to the input. Anticommuting
-    # rotations reverse sign. Preserve the global spinor phase as well.
-    pauli = (0, 0, 0)
-    kept = []
-    for i in reversed(range(len(rotations))):
-        axis, angle = rotations[i]
-        if i in projected or angle == round(angle):
-            turns = round(angle)
-            scalar *= (-1j) ** (turns % 4)
-            if turns & 1:
-                pauli = _mul(pauli, axis)
-            continue
-        x, z, _ = axis
-        a, b, _ = pauli
-        if ((a & z).bit_count() + (b & x).bit_count()) & 1:
-            angle = -angle
-        kept.append((axis, angle))
-    x, z, r = pauli
-    scalar *= 1j ** ((r + 2 * (word & z).bit_count()) % 4)
-    return (word ^ x, scalar, kept[::-1]), len(projected), len(rotations)
-
-
 class AmplitudePlan:
     """Compile once for a batch of words. No output probability table is built."""
 
-    def __init__(self, zs, packets, xs, gates, phase, available, *, assignments=None, fold=False):
+    def __init__(self, zs, packets, xs, gates, phase, available, *, fold=False):
         n = len(zs)
         self.xs = xs
-        if assignments is None:
-            self.word, scalar, rotations = _reduce(packets)
-        else:
-            reduced, self.projected_rotations, self.total_rotations = _project_rotations(zs, packets, assignments)
-            self.word, scalar, rotations = reduced
+        self.word, scalar, rotations = _reduce(packets)
         self.folded = None
         if fold:
             rotations, self.folded = _flip_table(self.word, rotations, available)
@@ -555,7 +501,7 @@ class AmplitudePlan:
 
 
 def _cancel_cz(n, stream, available, fit_error):
-    """Close matching CZs around diagonal local products before projection.
+    """Close matching CZs around diagonal local products before summation.
 
     Each wire records its last unclosed interaction and the local operator
     leading into it. A pair can close only at the top of *both* wires.
@@ -649,7 +595,7 @@ def _cancel_cz(n, stream, available, fit_error):
 
 
 def _regrouped_plan(zs, packets, available, frame, max_bond):
-    """Retry both coherent sums after regrouping, then project if permitted."""
+    """Retry both coherent sums without limiting the number of histories."""
     layers, bound = _regroup(packets, allow_rounding=max_bond is not None)
     for fold in (False, True):
         try:
@@ -658,17 +604,13 @@ def _regrouped_plan(zs, packets, available, frame, max_bond):
         except _TooWide:
             continue
     else:
-        if max_bond is None:
-            raise AmplitudesUnavailable("Triple parity sum exceeds the workspace")
-        try:
-            plan = AmplitudePlan(zs, layers, available=available, assignments=max_bond, **frame)
-        except _TooWide as exc:
-            raise AmplitudesUnavailable("Triple parity estimate exceeds the workspace") from exc
+        return None
     plan.regroup_error_bound = bound
     return plan
 
 
-def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None):
+def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None, correction=None):
+    budget = available
     frame = {}
     wires = iter(stream.wiring)
     try:
@@ -684,9 +626,19 @@ def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None):
     except _Unsupported as exc:
         raise UnsupportedFit(str(exc)) from exc
     except _TooWide as exc:
-        if neural:
-            if not frame:
-                raise AmplitudesUnavailable("Triple phase masks exceed the workspace") from exc
+        if not neural:
+            # A wide Pauli table can have a small spatial boundary. Keep the
+            # gate stream available if the user needs to inspect separate terms.
+            from .triple_strips import compile_strips
+
+            try:
+                grid = compile_strips(n, stream, available)
+            except AmplitudesUnavailable:
+                raise AmplitudesUnavailable("Triple amplitude sum exceeds the workspace") from exc
+            # A strip boundary can disappear when its two endpoints are
+            # summed together. Price that operation for the requested word.
+            return grid
+        if frame:
             try:
                 plan = AmplitudePlan(zs, packets, available=available, fold=True, **frame)
             except _TooWide:
@@ -695,16 +647,19 @@ def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None):
                     if reduced is not None:
                         return reduced
                 plan = _regrouped_plan(zs, packets, available, frame, max_bond)
-            plan.error = error
-            return plan
-        # A wide Pauli table can have a small spatial boundary. Keep the
-        # gate stream available if the user needs to inspect separate terms.
-        from .triple_strips import compile_strips
+            if plan is not None:
+                plan.error = error
+                return plan
+            del zs, packets
+            frame.clear()
 
-        try:
-            grid = compile_strips(n, stream, available)
-        except AmplitudesUnavailable:
-            raise AmplitudesUnavailable("Triple amplitude sum exceeds the workspace") from exc
-        # A strip boundary can disappear when its two endpoints are
-        # summed together. Price that operation for the requested word.
-        return grid
+    # Drop the failed plan and its traceback before reusing the workspace.
+    # Sign passes start from the original gates and need no Pauli masks.
+    from .triple_correction import coherent_signs
+    head = correction if max_bond is not None else None
+    plan = coherent_signs(head, n, stream, budget)
+    if plan is None:
+        raise AmplitudesUnavailable(
+            "Triple parity sum exceeds the workspace. No complete amplitude is available."
+        )
+    return plan

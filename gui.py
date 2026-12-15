@@ -7,6 +7,7 @@ import argparse
 import colorsys
 import csv
 import math
+import os
 import queue
 import threading
 import time
@@ -480,6 +481,7 @@ class _StudioJobs:
                         try:
                             amp_map, info = sim.neural_amplitudes_for_bitstrings(
                                 qc, words, n, return_info=True, _state=state,
+                                max_sign_work=int(os.environ.get("SMQ_STUDIO_SIGN_WORK", 1 << 34)) or None,
                             )
                         except (AmplitudesUnavailable, TensorBudgetExceeded, FloatingPointError,
                                 torch.linalg.LinAlgError) as exc:
@@ -488,11 +490,9 @@ class _StudioJobs:
                         else:
                             res["neural_info"] = info
                             details = ["Neural amplitude estimates"]
-                            if "projected_rotations" in info:
-                                details.append(Message(
-                                    "Triple projected {:,} of {:,} rotations · Amplitude accuracy unknown",
-                                    info["projected_rotations"], info["total_rotations"]))
-                            elif "correction_width" in info:
+                            if info.get("sign_passes", 0) > 1:
+                                details.append(Message("Triple streamed {:,} sign passes", info["sign_passes"]))
+                            if "correction_width" in info:
                                 details.append(Message(
                                     "Triple learned sign corrections · Peak width {} · Amplitude accuracy unknown",
                                     info["correction_width"]))

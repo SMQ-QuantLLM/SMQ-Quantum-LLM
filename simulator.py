@@ -208,15 +208,16 @@ class LLMQuantumSimulator:
     def neural_amplitudes_for_bitstrings(
         self, circuit, bitstrings: Sequence[str], n_qubits: int | None = None, *,
         max_bond: int | None = 32, pair_wires: bool = True, return_info: bool = False,
-        _state=None,
+        max_sign_work: int | None = None, _state=None,
     ):
         """Evaluate learned gates with Triple, preserving absolute complex phase.
 
-        Use a direct map or a coherent parity sum. For sums that exceed the
-        workspace, regroup commuting rotations before limiting extra parity
-        assignments with max_bond. None disables both near-integer rounding
-        and projection. Correction checkpoints can replace a projected
-        plan with learned sign responses. pair_wires is accepted for compatibility.
+        Stream shared signs when the entire sum cannot fit in one pass.
+        max_sign_work optionally limits the total number of binary table
+        entries processed across all sign passes and requested words.
+        An incomplete sum raises AmplitudesUnavailable.
+        Positive max_bond values are equivalent. None disables approximate
+        cancellations and learned sign corrections. pair_wires is ignored.
         """
         info = {"max_bond": max_bond, "truncations": 0, "paired_sites": 0, "method": "triple"}
         if not bitstrings:
@@ -242,33 +243,32 @@ class LLMQuantumSimulator:
                               RuntimeWarning, stacklevel=2)
 
         readers = []
+        sign_work = 0
         for wires, reg in parts:
             if isinstance(reg.geometry, TetrahedralMap):
                 readers.append((wires, reg))
                 continue
-            plan = reg.neural_amplitude_plan(max_bond)
-            head = getattr(self.model, "triple_correction", None)
-            if head is not None and getattr(plan, "projected_rotations", 0):
-                from .triple_correction import corrected_signs
-                corrected = corrected_signs(head, reg, plan)
-                if corrected is not None:
-                    readers.append((wires, corrected))
-                    info["avoided_projections"] = info.get("avoided_projections", 0) + plan.projected_rotations
-                    info["correction_width"] = max(info.get("correction_width", 0), corrected.peak)
-                    continue
+            plan = reg.neural_amplitude_plan(
+                max_bond, correction=getattr(self.model, "triple_correction", None))
             readers.append((wires, plan))
+            if hasattr(plan, "sign_width"):
+                sign_work += plan.work_per_term * plan.term_count * len(bitstrings)
+                if max_sign_work is not None and sign_work > max_sign_work:
+                    raise AmplitudesUnavailable(
+                        "Triple sign sum exceeds the requested work limit. "
+                        "Use triple_sign_plan to read individual contributions."
+                    )
+                info["sign_width"] = max(info.get("sign_width", 0), plan.sign_width)
+                info["sign_passes"] = info.get("sign_passes", 0) + plan.term_count
+                if plan.learned:
+                    info["correction_width"] = max(info.get("correction_width", 0), plan.sign_width)
+                    continue
             info["fit_error"] = max(info.get("fit_error", 0.), plan.error)
             if getattr(plan, "cancelled_cz_pairs", 0):
                 info["cancelled_cz_pairs"] = info.get("cancelled_cz_pairs", 0) + plan.cancelled_cz_pairs
             if getattr(plan, "regroup_error_bound", 0.):
                 info["regroup_error_bound"] = info.get("regroup_error_bound", 0.) + plan.regroup_error_bound
-            if getattr(plan, "projected_rotations", 0):
-                info["projected_rotations"] = info.get("projected_rotations", 0) + plan.projected_rotations
-                info["total_rotations"] = info.get("total_rotations", 0) + plan.total_rotations
-        if not return_info and "projected_rotations" in info:
-            warnings.warn(f"Triple approximated {info['projected_rotations']} rotations. "
-                          "Amplitude accuracy is unknown.", RuntimeWarning, stacklevel=2)
-        elif not return_info and "avoided_projections" in info:
+        if not return_info and "correction_width" in info:
             warnings.warn("Triple used learned sign corrections. Amplitude accuracy is unknown.",
                           RuntimeWarning, stacklevel=2)
         elif not return_info and "fit_error" in info:
@@ -292,6 +292,29 @@ class LLMQuantumSimulator:
                 phase *= factor
             result.update(zip(words, (logmag.exp() * phase).tolist()))
         return (result, info) if return_info else result
+
+    @torch.no_grad()
+    def triple_sign_plan(self, circuit, *, workspace_mb: int | None = None, learned: bool = True):
+        """Prepare a random-access sign sum without evaluating any contributions.
+
+        The leftmost digit is qubit zero. Only the sum of all term_count terms
+        is an amplitude. Use the same plan and workspace when resuming a range.
+        """
+        from .triple_correction import coherent_signs
+
+        n = circuit_num_qubits(circuit)
+        reg = TripleRegister(range(n), "cpu")
+        if workspace_mb is not None:
+            if workspace_mb < 1:
+                raise ValueError("workspace_mb must be positive")
+            reg.budget = min(reg.budget, int(workspace_mb) << 20)
+        self._predict_operators(reg, *self.tok.tokenize_circuit(circuit, n)[1:])
+        head = getattr(self.model, "triple_correction", None) if learned else None
+        stream = reg.predicted_stream
+        plan = coherent_signs(head, n, stream, reg.budget - stream.nbytes)
+        if plan is None:
+            raise AmplitudesUnavailable("No supported Triple sign plan fits the workspace.")
+        return plan
 
     def triple_strip_plan(self, circuit, *, strip_rows: int | None = None):
         """Plan a streamed amplitude sum on a repeated four-layer CZ grid.
