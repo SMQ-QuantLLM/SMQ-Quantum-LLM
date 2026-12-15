@@ -265,6 +265,11 @@ class LLMQuantumSimulator:
                         info["resolved_crossings"] = info.get("resolved_crossings", 0) + grouped.resolved_crossings
                         info["resolution_bound"] = info.get("resolution_bound", 0.) + grouped.resolution_bound
                         info["independent_signs"] = info.get("independent_signs", 0) + grouped.independent_signs
+                        info["projection_cycles"] = max(info.get("projection_cycles", 0), grouped.projection_cycles)
+                        if grouped.on_demand:
+                            info["on_demand_responses"] = True
+                        if grouped.local_assignments:
+                            info["local_assignments"] = info.get("local_assignments", 0) + grouped.local_assignments
                         if grouped.tile_windows:
                             info["tile_windows"] = info.get("tile_windows", 0) + grouped.tile_windows
                             info["tiled_workspace_bytes"] = max(

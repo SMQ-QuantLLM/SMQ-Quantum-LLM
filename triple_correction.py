@@ -118,6 +118,18 @@ def _split_output(ops):
     return internal, phase, output_cz
 
 
+def _projection_cycles(n, ops):
+    """Count dependent interaction layers, capping only the work multiplier."""
+    depth = [0] * n
+    for a, b, _ in ops:
+        if b >= 0:
+            layer = 1 + max(depth[a], depth[b])
+            if layer >= 20:
+                return 20
+            depth[a] = depth[b] = layer
+    return max(1, max(depth, default=0))
+
+
 def _field(n, ops):
     internal, phase, output_cz = _split_output(ops)
     nodes, fields, endpoints = [], [], []
@@ -449,15 +461,17 @@ def coherent_signs(head, n, stream, available, *, block_work=None, phase_basis=F
         else:
             from .triple_blocks import _resolve_links, compile_blocks
 
+            cycles = _projection_cycles(n, ops) if phase_basis else 1
             internal, phase, output_cz = _split_output(ops)
             if phase_basis:
                 internal, count, bound = _resolve_links(n, internal)
             plan = compile_blocks(n, internal, phase, output_cz, available - reserve, block_work,
-                                  phase_basis=phase_basis, projection_work=projection_work)
+                                  phase_basis=phase_basis, projection_work=projection_work, cycles=cycles)
             if plan is None:
                 return None
             if phase_basis:
                 plan.resolved_crossings, plan.resolution_bound = count, bound
+                plan.projection_cycles = cycles
             plan.learned = local is not None
         plan.workspace_bytes += reserve
         plan.error = expm1(error)
