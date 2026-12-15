@@ -8,7 +8,7 @@ from typing import Sequence
 
 import numpy as np
 
-from SMQLLM.gates import (
+from .gates import (
     GATE_SPECS,
     circuit_num_qubits,
     extract_gate_ops_ccx,

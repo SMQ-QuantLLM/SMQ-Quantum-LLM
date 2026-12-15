@@ -8,9 +8,9 @@ from pathlib import Path
 
 import torch
 
-from SMQLLM.model import ModelConfig, QuantumLLM
-from SMQLLM.tokenizer import CircuitTokenizer
-from SMQLLM.utils import CKPT_FORMAT
+from .model import ModelConfig, QuantumLLM
+from .tokenizer import CircuitTokenizer
+from .utils import CKPT_FORMAT
 
 
 def _prim(d: dict) -> dict:

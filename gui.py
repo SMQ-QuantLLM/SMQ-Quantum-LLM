@@ -7,9 +7,7 @@ import argparse
 import colorsys
 import csv
 import math
-import os
 import queue
-import sys
 import threading
 import time
 import traceback
@@ -21,21 +19,22 @@ try:
 except ImportError:
     tk = None
 
-_ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(_ROOT_DIR) not in sys.path and os.path.isdir(_ROOT_DIR):
-    sys.path.insert(0, str(_ROOT_DIR))
+if not __package__:
+    from _smq_bootstrap import local_package
+
+    __package__ = local_package(__file__)
 
 import numpy as np
 
-from SMQLLM.checkpoint import load_checkpoint, save_checkpoint
-from SMQLLM.corpus import GenConfig, build_random_corpus, make_batch
-from SMQLLM.evaluation import (
+from .checkpoint import load_checkpoint, save_checkpoint
+from .corpus import GenConfig, build_random_corpus, make_batch
+from .evaluation import (
     _amplitudes_all_from_state,
     _amplitudes_bits_from_state,
     _evolve_circuit,
     _sample_counts_from_state,
 )
-from SMQLLM.gates import (
+from .gates import (
     GATE_SPECS,
     STREAM_SIMPLIFY_WINDOW,
     count_gate_ops,
@@ -43,15 +42,15 @@ from SMQLLM.gates import (
     iter_simplified_ops,
     probe_gates,
 )
-from SMQLLM.model import ModelConfig, QuantumLLM, count_params, register_states
-from SMQLLM.qasm import _LazyInstructions, circuit_from_qasm
-from SMQLLM.simulator import LLMQuantumSimulator
-from SMQLLM.teacher import OBS_DIM, teacher_amplitudes, teacher_probs
-from SMQLLM.tensor_register import TensorBudgetExceeded
-from SMQLLM.tokenizer import CircuitTokenizer
-from SMQLLM.triple_amplitudes import AmplitudesUnavailable
-from SMQLLM.ui_text import LANGUAGES, SAMPLING_TIP, ZH_CN, Message, UiLanguage, joined
-from SMQLLM.utils import default_device, format_gate_step, torch
+from .model import ModelConfig, QuantumLLM, count_params, register_states
+from .qasm import _LazyInstructions, circuit_from_qasm
+from .simulator import LLMQuantumSimulator
+from .teacher import OBS_DIM, teacher_amplitudes, teacher_probs
+from .tensor_register import TensorBudgetExceeded
+from .tokenizer import CircuitTokenizer
+from .triple_amplitudes import AmplitudesUnavailable
+from .ui_text import LANGUAGES, SAMPLING_TIP, ZH_CN, Message, UiLanguage, joined
+from .utils import default_device, format_gate_step, torch
 
 
 # ---------------------------------------------------------------------------
@@ -1852,7 +1851,7 @@ class SMQLLMGuiApp(_StudioJobs):
 def launch_gui(checkpoint: str | None = None, qasm: str | None = None) -> None:
     # Keep Qt optional, including for installations that use the CLI only.
     try:
-        from SMQLLM.studio import launch_studio
+        from .studio import launch_studio
     except ModuleNotFoundError as exc:
         if exc.name != "PyQt5" or tk is None:
             raise

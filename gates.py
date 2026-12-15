@@ -10,8 +10,8 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-from SMQLLM.utils import default_device  # ensures sys.path is configured
-from smq_transformer import (
+from .utils import default_device
+from .smq_transformer import (
     Instruction,
     QuantumCircuit,
     QuantumSimulator,

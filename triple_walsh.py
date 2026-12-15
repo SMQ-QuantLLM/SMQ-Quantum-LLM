@@ -11,7 +11,7 @@ from operator import index as integer
 
 import numpy as np
 
-from SMQLLM.triple_parity import _CX, _CZ, _H, _equations, _rotate
+from .triple_parity import _CX, _CZ, _H, _equations, _rotate
 
 
 def _partial(term, count, start, stop):

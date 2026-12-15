@@ -11,7 +11,7 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-from SMQLLM.gates import (
+from .gates import (
     _CALL_STYLE,
     GATE_ALIASES,
     GATE_SPECS,

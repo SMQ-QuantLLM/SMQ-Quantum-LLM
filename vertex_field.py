@@ -16,7 +16,7 @@ from math import log
 import numpy as np
 import torch
 
-from SMQLLM.tensor_register import TensorBudgetExceeded
+from .tensor_register import TensorBudgetExceeded
 
 _I = np.eye(2, dtype=complex)
 _PAULI = {"I": _I, "X": _I[::-1], "Y": np.array([[0, -1j], [1j, 0]]),

@@ -8,9 +8,9 @@ from typing import Sequence
 import numpy as np
 import torch
 
-from SMQLLM.checkpoint import load_checkpoint
-from SMQLLM.corpus import _bits_of
-from SMQLLM.evaluation import (
+from .checkpoint import load_checkpoint
+from .corpus import _bits_of
+from .evaluation import (
     _amplitudes_all_from_state,
     _amplitudes_bits_from_state,
     _evolve_circuit,
@@ -18,12 +18,12 @@ from SMQLLM.evaluation import (
     _sample_counts_from_state,
     sample_bitstrings_stream,
 )
-from SMQLLM.gates import circuit_num_qubits, count_gate_ops
-from SMQLLM.model import QuantumLLM
-from SMQLLM.qasm import _LazyInstructions, circuit_from_qasm
-from SMQLLM.tensor_register import NeuralAmplitudeRegister, _wire_order
-from SMQLLM.tokenizer import CircuitTokenizer
-from SMQLLM.utils import default_device
+from .gates import circuit_num_qubits, count_gate_ops
+from .model import QuantumLLM
+from .qasm import _LazyInstructions, circuit_from_qasm
+from .tensor_register import NeuralAmplitudeRegister, _wire_order
+from .tokenizer import CircuitTokenizer
+from .utils import default_device
 
 
 class LLMQuantumSimulator:
@@ -208,8 +208,8 @@ class LLMQuantumSimulator:
         plan.term(word, i) and plan.partial(word, start, stop) use the raw
         fitted phase. Only all plan.term_count terms together give an amplitude.
         """
-        from SMQLLM.triple_amplitudes import AmplitudesUnavailable
-        from SMQLLM.triple_strips import StripPlan, compile_strips
+        from .triple_amplitudes import AmplitudesUnavailable
+        from .triple_strips import StripPlan, compile_strips
 
         n = circuit_num_qubits(circuit)
         reg = self._get_state(circuit, n)[1]

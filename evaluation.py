@@ -8,11 +8,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from SMQLLM.corpus import Record, _bits_of
-from SMQLLM.gates import simplify_gate_ops
-from SMQLLM.model import EvolvedState, IndependentRegisters, QuantumLLM, register_states
-from SMQLLM.tensor_register import TensorRegister
-from SMQLLM.tokenizer import CircuitTokenizer, describe_prefix
+from .corpus import Record, _bits_of
+from .gates import simplify_gate_ops
+from .model import EvolvedState, IndependentRegisters, QuantumLLM, register_states
+from .tensor_register import TensorRegister
+from .tokenizer import CircuitTokenizer, describe_prefix
 
 
 def _counts_from_bits(bits_np: np.ndarray) -> dict[str, int]:

@@ -9,9 +9,9 @@ import warnings
 import numpy as np
 import torch
 
-from SMQLLM.vertex_field import VertexField
-from SMQLLM.phase_geometry import reduce_phases
-from SMQLLM.sign_sampling import compile_signs
+from .vertex_field import VertexField
+from .phase_geometry import reduce_phases
+from .sign_sampling import compile_signs
 
 
 def _bits(mask):

@@ -12,7 +12,7 @@ from math import cos, pi, sin
 import numpy as np
 import torch
 
-from SMQLLM.tetrahedron import _bits
+from .tetrahedron import _bits
 
 
 class _TooWide(Exception):

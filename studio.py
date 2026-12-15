@@ -14,7 +14,7 @@ from PyQt5 import QtWidgets as W
 from PyQt5.QtCore import QSignalBlocker, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFontMetrics, QKeySequence, QPainter, QTextCursor
 
-from SMQLLM.gui import (
+from .gui import (
     PRESET_QASMS,
     SAMPLING_MODES,
     SAMPLING_TIP,
@@ -24,9 +24,9 @@ from SMQLLM.gui import (
     format_flex,
     format_phase_pi,
 )
-from SMQLLM.model import count_params
-from SMQLLM.qasm import circuit_from_qasm
-from SMQLLM.studio_views import (
+from .model import count_params
+from .qasm import circuit_from_qasm
+from .studio_views import (
     BLUE,
     DIM,
     GOLD,
@@ -44,8 +44,8 @@ from SMQLLM.studio_views import (
     short_bits,
     theme,
 )
-from SMQLLM.ui_text import LANGUAGES, ZH_CN, Message, UiLanguage, joined
-from SMQLLM.utils import default_device, torch
+from .ui_text import LANGUAGES, ZH_CN, Message, UiLanguage, joined
+from .utils import default_device, torch
 
 
 def layout(parent=None, *, vertical=False, pad=(0, 0, 0, 0), gap=0):

@@ -16,15 +16,15 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from SMQLLM.checkpoint import load_checkpoint, save_checkpoint
-from SMQLLM.corpus import _bits_of, make_batch, random_circuit, record_from_circuit, structured_circuit
-from SMQLLM.evaluation import _state_from_tokenized
-from SMQLLM.gates import GATE_SPECS, probe_gates
-from SMQLLM.model import register_states
-from SMQLLM.teacher import (
+from .checkpoint import load_checkpoint, save_checkpoint
+from .corpus import _bits_of, make_batch, random_circuit, record_from_circuit, structured_circuit
+from .evaluation import _state_from_tokenized
+from .gates import GATE_SPECS, probe_gates
+from .model import register_states
+from .teacher import (
     _bloch_and_zz_from_psi, sample_teacher_gate_ops, teacher_amplitudes, teacher_probs,
 )
-from SMQLLM.training import _reference_states, _sv_distance, sv_dynamics_loss, sv_rollout
+from .training import _reference_states, _sv_distance, sv_dynamics_loss, sv_rollout
 
 
 @torch.no_grad()

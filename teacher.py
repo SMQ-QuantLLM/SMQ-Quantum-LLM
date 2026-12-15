@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from SMQLLM.gates import GATE_SPECS, gate_1q, gate_2q, gate_unitary_vec, QuantumSimulator
+from .gates import GATE_SPECS, gate_1q, gate_2q, gate_unitary_vec, QuantumSimulator
 
 if TYPE_CHECKING:
-    from SMQLLM.tokenizer import CircuitTokenizer
+    from .tokenizer import CircuitTokenizer
 
 OBS_DIM = 8  # (<X>, <Y>, <Z>, <Z_q Z_{q+1}>, <X_q Z_{q+1}>, <Z_{q-1} X_q Z_{q+1}>, GHZ_cos, GHZ_sin)
 

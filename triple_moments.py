@@ -15,9 +15,9 @@ from math import comb, fsum, log
 import numpy as np
 import torch
 
-from SMQLLM.tensor_register import TensorBudgetExceeded
-from SMQLLM.triple_parity import constraint_bytes
-from SMQLLM.vertex_field import _PAULI, VertexField
+from .tensor_register import TensorBudgetExceeded
+from .triple_parity import constraint_bytes
+from .vertex_field import _PAULI, VertexField
 
 _BASIS = np.array([_PAULI[c] for c in "IXYZ"])
 _PAIR_BASIS = np.array([np.kron(a, b) for a in _BASIS for b in _BASIS])

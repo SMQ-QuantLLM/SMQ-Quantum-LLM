@@ -6,9 +6,9 @@ import os
 import warnings
 import torch
 
-from SMQLLM import triple_parity
-from SMQLLM.tensor_register import TensorRegister
-from SMQLLM.tetrahedron import GateStream, TetrahedralMap
+from . import triple_parity
+from .tensor_register import TensorRegister
+from .tetrahedron import GateStream, TetrahedralMap
 
 
 class TripleRegister(TensorRegister):
@@ -110,7 +110,7 @@ class TripleRegister(TensorRegister):
             )
             return self._parity
 
-        from SMQLLM.triple_moments import TripleMoments
+        from .triple_moments import TripleMoments
 
         reason = self.parity_info["reason"]
         if self._constraints:
@@ -135,7 +135,7 @@ class TripleRegister(TensorRegister):
         """Bounded complex readout, independent of the sampled probabilities."""
         if isinstance(self.geometry, TetrahedralMap):
             return self.log_amplitudes(bits)
-        from SMQLLM.triple_amplitudes import AmplitudesUnavailable, compile_amplitudes
+        from .triple_amplitudes import AmplitudesUnavailable, compile_amplitudes
 
         if self._amplitudes is None:
             stream = self._readout_stream or self._amp_stream

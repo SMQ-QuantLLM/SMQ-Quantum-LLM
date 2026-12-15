@@ -4,20 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import math
-import os
 import sys
-from pathlib import Path
 from typing import Sequence
 
 import torch
-
-# Ensure package parent and QuantumLLM sibling directory are importable
-_PKG_DIR = Path(__file__).resolve().parent
-_ROOT_DIR = _PKG_DIR.parent
-_QLLM_DIR = _ROOT_DIR / "QuantumLLM"
-for _p in (str(_ROOT_DIR), str(_PKG_DIR), str(_QLLM_DIR)):
-    if _p not in sys.path and os.path.isdir(_p):
-        sys.path.insert(0, _p)
 
 CKPT_FORMAT = "smq_llm_ckpt_v3"
 

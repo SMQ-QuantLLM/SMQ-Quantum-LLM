@@ -4,28 +4,27 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 from pathlib import Path
 
-_ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(_ROOT_DIR) not in sys.path and os.path.isdir(_ROOT_DIR):
-    sys.path.insert(0, str(_ROOT_DIR))
+if not __package__:
+    from _smq_bootstrap import local_package
+
+    __package__ = local_package(__file__)
 
 import numpy as np
 
-from SMQLLM.checkpoint import load_checkpoint
-from SMQLLM.corpus import GenConfig, build_random_corpus, random_circuit
-from SMQLLM.evaluation import evaluate, model_log_probs_all
-from SMQLLM.gates import GATE_SPECS, STREAM_SIMPLIFY_WINDOW, probe_gates
-from SMQLLM.model import count_params
-from SMQLLM.qasm import circuit_from_qasm
-from SMQLLM.refinement import refine
-from SMQLLM.simulator import LLMQuantumSimulator
-from SMQLLM.teacher import teacher_probs
-from SMQLLM.tokenizer import CircuitTokenizer, describe_prefix
-from SMQLLM.training import train
-from SMQLLM.utils import default_device, make_gate_streamer
+from .checkpoint import load_checkpoint
+from .corpus import GenConfig, build_random_corpus, random_circuit
+from .evaluation import evaluate, model_log_probs_all
+from .gates import GATE_SPECS, STREAM_SIMPLIFY_WINDOW, probe_gates
+from .model import count_params
+from .qasm import circuit_from_qasm
+from .refinement import refine
+from .simulator import LLMQuantumSimulator
+from .teacher import teacher_probs
+from .tokenizer import CircuitTokenizer, describe_prefix
+from .training import train
+from .utils import default_device, make_gate_streamer
 
 
 def _fresh_records(ck: dict, tok: CircuitTokenizer, args, n: int, seed: int):
@@ -422,11 +421,13 @@ def main() -> None:
     g = sub.add_parser("gui", help="launch the Hue-160° OpenQASM & amplitude inspector GUI")
     g.add_argument("--checkpoint", default=None, help="optional path to .pt checkpoint")
     g.add_argument("--qasm", default=None, help="optional path to .qasm file")
-    g.set_defaults(
-        func=lambda a: __import__("SMQLLM.gui", fromlist=["launch_gui"]).launch_gui(
-            checkpoint=a.checkpoint, qasm=a.qasm
-        )
-    )
+
+    def cmd_gui(args):
+        from .gui import launch_gui
+
+        launch_gui(checkpoint=args.checkpoint, qasm=args.qasm)
+
+    g.set_defaults(func=cmd_gui)
 
     args = ap.parse_args()
     args.func(args)

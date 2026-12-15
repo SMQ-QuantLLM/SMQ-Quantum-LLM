@@ -13,10 +13,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from SMQLLM.gates import GATE_SPECS
-from SMQLLM.teacher import OBS_DIM
-from SMQLLM.tensor_register import TensorRegister
-from SMQLLM.triple_register import TripleRegister
+from .gates import GATE_SPECS
+from .teacher import OBS_DIM
+from .tensor_register import TensorRegister
+from .triple_register import TripleRegister
 
 
 @dataclass

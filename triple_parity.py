@@ -13,7 +13,7 @@ import os
 
 import numpy as np
 
-from SMQLLM.tetrahedron import TetrahedralMap
+from .tetrahedron import TetrahedralMap
 
 
 _H = np.array([[1., 1.], [1., -1.]]) / sqrt(2)
@@ -317,7 +317,7 @@ def _compile_frame(n, zs, packets, delta, available):
     def interference(reason):
         # Restart at the first unresolved packet. The independent-flip
         # shortcut discards relative phases which paired histories need.
-        from SMQLLM.triple_interference import interference_readout
+        from .triple_interference import interference_readout
 
         constraints = _surviving_checks(zs, word, remaining, packets[layer:])
         info["parity_checks"] = len(constraints)

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import torch
 
-from SMQLLM.checkpoint import _prim, _torch_load, load_checkpoint, save_checkpoint
-from SMQLLM.cli import (
+from .checkpoint import _prim, _torch_load, load_checkpoint, save_checkpoint
+from .cli import (
     _fresh_records,
     add_gate_stream_args,
     add_gen_args,
@@ -14,7 +14,7 @@ from SMQLLM.cli import (
     cmd_qasm,
     main,
 )
-from SMQLLM.corpus import (
+from .corpus import (
     ARITY_WEIGHTS,
     GenConfig,
     Record,
@@ -29,7 +29,7 @@ from SMQLLM.corpus import (
     save_corpus,
     structured_circuit,
 )
-from SMQLLM.evaluation import (
+from .evaluation import (
     _counts_from_bits,
     _evolve_circuit,
     _evolve_single_circuit,
@@ -44,7 +44,7 @@ from SMQLLM.evaluation import (
     sample_bitstrings,
     sample_bitstrings_stream,
 )
-from SMQLLM.gates import (
+from .gates import (
     GATE_ALIASES,
     GATE_SPECS,
     STREAM_SIMPLIFY_WINDOW,
@@ -67,7 +67,7 @@ from SMQLLM.gates import (
     probe_gates,
     simplify_gate_ops,
 )
-from SMQLLM.model import (
+from .model import (
     CausalReadoutBlock,
     CrossQubitBlock,
     ModelConfig,
@@ -75,9 +75,9 @@ from SMQLLM.model import (
     count_params,
     qubit_pos_encoding,
 )
-from SMQLLM.qasm import BodyStmt, GateDef, _LazyInstructions, _TopInvocation, circuit_from_qasm
-from SMQLLM.simulator import LLMQuantumSimulator
-from SMQLLM.teacher import (
+from .qasm import BodyStmt, GateDef, _LazyInstructions, _TopInvocation, circuit_from_qasm
+from .simulator import LLMQuantumSimulator
+from .teacher import (
     OBS_DIM,
     _bloch_and_zz_from_psi,
     canonicalize_global_phase,
@@ -87,9 +87,9 @@ from SMQLLM.teacher import (
     teacher_samples,
     teacher_step_trajectory,
 )
-from SMQLLM.tokenizer import CircuitTokenizer, describe_prefix
-from SMQLLM.training import lr_at, train
-from SMQLLM.utils import (
+from .tokenizer import CircuitTokenizer, describe_prefix
+from .training import lr_at, train
+from .utils import (
     CKPT_FORMAT,
     autocast_ctx,
     default_device,

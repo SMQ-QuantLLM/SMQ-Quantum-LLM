@@ -11,9 +11,9 @@ from math import cos, log, pi, remainder, sin, sqrt
 import numpy as np
 import torch
 
-from SMQLLM.tetrahedron import _bits
-from SMQLLM.triple_interference import _indices, _schedule, _TooWide, _xor
-from SMQLLM.triple_parity import _mul, _rotate, _signed_groups, _Unsupported, stream_workspace
+from .tetrahedron import _bits
+from .triple_interference import _indices, _schedule, _TooWide, _xor
+from .triple_parity import _mul, _rotate, _signed_groups, _Unsupported, stream_workspace
 
 
 class AmplitudesUnavailable(ValueError):
@@ -325,7 +325,7 @@ def compile_amplitudes(n, stream, available):
     except _TooWide as exc:
         # A wide Pauli table can have a small spatial boundary. Keep the
         # gate stream available if the user needs to inspect separate terms.
-        from SMQLLM.triple_strips import compile_strips
+        from .triple_strips import compile_strips
 
         try:
             grid = compile_strips(n, stream, available)

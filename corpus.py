@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from SMQLLM.gates import (
+from .gates import (
     GATE_SPECS,
     QuantumCircuit,
     QuantumSimulator,
@@ -20,16 +20,16 @@ from SMQLLM.gates import (
     circuit_num_qubits,
     extract_gate_ops,
 )
-from SMQLLM.qasm import circuit_from_qasm
-from SMQLLM.teacher import (
+from .qasm import circuit_from_qasm
+from .teacher import (
     OBS_DIM,
     sample_teacher_gate_ops,
     teacher_probs,
     teacher_samples,
     teacher_step_trajectory,
 )
-from SMQLLM.tokenizer import CircuitTokenizer
-from SMQLLM.utils import CKPT_FORMAT
+from .tokenizer import CircuitTokenizer
+from .utils import CKPT_FORMAT
 
 
 @dataclass

@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import os
-import sys
-from pathlib import Path
+if __package__:
+    from .cli import main
+else:
+    from importlib import import_module
+    from _smq_bootstrap import local_package
 
-_ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(_ROOT_DIR) not in sys.path and os.path.isdir(_ROOT_DIR):
-    sys.path.insert(0, str(_ROOT_DIR))
-
-from SMQLLM.cli import main
+    main = import_module(local_package(__file__)).main
 
 if __name__ == "__main__":
     main()

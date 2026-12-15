@@ -9,7 +9,7 @@ import os
 
 import numpy as np
 
-from SMQLLM.gates import _phase_blocks
+from .gates import _phase_blocks
 
 
 _Z = np.diag([1, -1])

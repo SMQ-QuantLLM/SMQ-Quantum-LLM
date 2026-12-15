@@ -24,10 +24,10 @@ from PyQt5.QtGui import (
     QTextFormat,
 )
 
-from SMQLLM.gates import GATE_SPECS
-from SMQLLM.gui import format_flex, format_phase_pi, phase_to_hex
-from SMQLLM.ui_text import Message, UiLanguage
-from SMQLLM.utils import format_gate_step
+from .gates import GATE_SPECS
+from .gui import format_flex, format_phase_pi, phase_to_hex
+from .ui_text import Message, UiLanguage
+from .utils import format_gate_step
 
 BG = "#0c1019"
 PANEL = "#141b29"

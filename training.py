@@ -11,14 +11,14 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from SMQLLM.checkpoint import _torch_load, save_checkpoint
-from SMQLLM.corpus import GenConfig, build_random_corpus, load_corpus, make_batch, save_corpus
-from SMQLLM.evaluation import evaluate, print_worst_circuits
-from SMQLLM.gates import GATE_SPECS, probe_gates
-from SMQLLM.model import ModelConfig, QuantumLLM, count_params, qubit_pos_encoding
-from SMQLLM.teacher import OBS_DIM
-from SMQLLM.tokenizer import CircuitTokenizer
-from SMQLLM.utils import CKPT_FORMAT, autocast_ctx, default_device
+from .checkpoint import _torch_load, save_checkpoint
+from .corpus import GenConfig, build_random_corpus, load_corpus, make_batch, save_corpus
+from .evaluation import evaluate, print_worst_circuits
+from .gates import GATE_SPECS, probe_gates
+from .model import ModelConfig, QuantumLLM, count_params, qubit_pos_encoding
+from .teacher import OBS_DIM
+from .tokenizer import CircuitTokenizer
+from .utils import CKPT_FORMAT, autocast_ctx, default_device
 
 
 def lr_at(step: int, total: int, lr: float, warmup: int, min_ratio: float) -> float:
@@ -70,7 +70,7 @@ def sv_rollout(model, gate_ids, qubits, params, step_mask, lengths, width, bond_
 
 def _reference_states(record, tok):
     """Replay the same primitive gates on the reference simulator; keep all Schmidt sectors."""
-    from smq_transformer import Transformer
+    from .smq_transformer import Transformer
 
     cached = getattr(record, "_sv_states", None)
     if cached is not None:

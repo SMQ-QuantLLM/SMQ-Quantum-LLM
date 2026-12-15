@@ -12,9 +12,9 @@ from math import fsum, log
 
 import numpy as np
 
-from SMQLLM.tetrahedron import _bits
-from SMQLLM.triple_amplitudes import AmplitudesUnavailable, _FramePhase
-from SMQLLM.triple_parity import _diagonal, _H
+from .tetrahedron import _bits
+from .triple_amplitudes import AmplitudesUnavailable, _FramePhase
+from .triple_parity import _diagonal, _H
 
 
 def _coordinates(masks):

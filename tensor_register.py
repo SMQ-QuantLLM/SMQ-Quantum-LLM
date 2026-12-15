@@ -131,7 +131,7 @@ class TensorRegister:
     @classmethod
     def for_circuit(cls, n, qubits, branches):
         """Every circuit register uses Triple, including empty and single-wire inputs."""
-        from SMQLLM.triple_register import TripleRegister
+        from .triple_register import TripleRegister
         return TripleRegister(range(n), qubits.device)
 
     def __init__(self, order, device, *, adaptive=False, max_bond=None):

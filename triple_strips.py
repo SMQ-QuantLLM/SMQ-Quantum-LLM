@@ -13,9 +13,9 @@ from operator import index as integer
 import numpy as np
 import torch
 
-from SMQLLM.triple_amplitudes import AmplitudesUnavailable
-from SMQLLM.triple_parity import _decode, _diagonal, _H, _MAX_LOG_ERROR, _Unsupported
-from SMQLLM.triple_walsh import WalshSum, _partial, _support
+from .triple_amplitudes import AmplitudesUnavailable
+from .triple_parity import _decode, _diagonal, _H, _MAX_LOG_ERROR, _Unsupported
+from .triple_walsh import WalshSum, _partial, _support
 
 
 def _product(matrices):
@@ -255,7 +255,7 @@ class StripPlan:
 
     def junctions(self, word):
         """Join crossing CZ endpoints before summing the remaining parity fields."""
-        from SMQLLM.triple_junctions import compile_junctions
+        from .triple_junctions import compile_junctions
 
         return compile_junctions(self, word).reduce()
 
