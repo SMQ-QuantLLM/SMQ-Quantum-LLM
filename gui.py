@@ -465,6 +465,8 @@ class _StudioJobs:
                     registers = [local[1] for _, local in register_states(state)]
                     views = [reg._moments for reg in registers if getattr(reg, "_moments", None) is not None]
                     parity = [reg.parity_info for reg in registers if getattr(reg, "_parity", None) is not None]
+                    complete = all(getattr(getattr(reg, "_parity", None), "columns", None) is not None
+                                   for reg in registers)
                     notes = ["Triple direct sampling · Parity readout"]
                     if views or parity:
                         notes = [Message("Triple approximate sampling · Order {} · Fidelity unknown",
@@ -595,7 +597,9 @@ class _StudioJobs:
                                 details.append(Message(
                                     "Triple learned sign corrections · Peak width {} · Amplitude accuracy unknown",
                                     info["correction_width"]))
-                            elif "fit_error" in info and not (parity and len(qr) == len(registers)):
+                            elif complete:
+                                details.append("Amplitudes from the completed Householder basis")
+                            elif "fit_error" in info:
                                 details.append(Message("Triple parity sum · Max per-register operator error bound {:.3g}",
                                                        info["fit_error"]))
                             elif "amplitude_error_bound" in info:
@@ -620,7 +624,7 @@ class _StudioJobs:
                                           "Enable neural amplitude estimates to stream the complex sum."])
                         else:
                             amp_map = dict(zip(words, amps.tolist()))
-                            fitted = any(getattr(reg, "_amplitudes", None) is not None for reg in registers)
+                            fitted = complete or any(getattr(reg, "_amplitudes", None) is not None for reg in registers)
                             notes.append("Absolute amplitudes from fitted gates" if fitted else "Absolute amplitudes")
                     res.update(
                         sampling_note=joined(" · ", notes), neural_amplitudes=use_estimator and amp_map is not None,

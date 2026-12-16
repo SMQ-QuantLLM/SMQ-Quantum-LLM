@@ -299,9 +299,10 @@ def standard_columns(field, stream, available):
     from .triple_parity import _CX, _CZ, _H
     from .vertex_field import VertexField, _min_degree
 
+    if not isinstance(field, VertexField) or field.reversible or stream is None:
+        return None
     n = field.n
-    if (not isinstance(field, VertexField) or field.reversible or n < 2
-            or stream is None or (128 << n) > available):
+    if n < 2 or (128 << n) > available:
         return None
     cut = n // 2
     width, height = 1 << cut, 1 << (n - cut)

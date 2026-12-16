@@ -249,7 +249,13 @@ class TripleRegister(TensorRegister):
 
     def conditionals(self, bits):
         self._check_workspace(64 * (self.n + len(bits)))
-        yield from (self._standard or self.geometry).conditionals(bits)
+        if self._standard is None:
+            yield from self.geometry.conditionals(bits)
+        else:
+            # Match the probability floor in VertexField.conditionals before
+            # passing these values to the Standard neural decoder.
+            for logp in self._standard.conditionals(bits):
+                yield logp.exp().clamp_min(1e-12).log().log_softmax(dim=-1)
 
     def observables(self):
         return (self._standard or self.geometry).observables(self.device)
