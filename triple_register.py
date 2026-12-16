@@ -111,10 +111,15 @@ class TripleRegister(TensorRegister):
                 self.storage += self._parity.nbytes
         if self._parity is not None:
             error = self.parity_info["relative_operator_error_bound"]
+            if "householder_columns" in self.parity_info:
+                warnings.warn(
+                    "Triple Householder QR recombination retains both crossing phases. "
+                    f"Estimated relative operator error bound for fitted gates {error:.3g}.",
+                    RuntimeWarning, stacklevel=3,
+                )
+                return self._parity
             method = ("coherent parity readout" if "interference_directions" in self.parity_info
                       else "global parity readout")
-            if "householder_columns" in self.parity_info:
-                method = "Householder QR recombination"
             warnings.warn(
                 f"Approximate Triple sampling with {method}. "
                 f"Estimated relative operator error bound {error:.3g} before neural readout. "

@@ -233,6 +233,7 @@ ZH_CN = {
         "Triple 使用了理想相位抵消。神经网络读出前，非目标态的概率上限估计为 {:.6g}。",
     "Triple direct sampling · Parity readout": "Triple 直接采样 · 奇偶校验读出",
     "Triple approximate sampling · Order {} · Fidelity unknown": "Triple 近似采样 · {} 阶 · 保真度未知",
+    "Triple · Direct Born sampling from fitted gates": "Triple · 根据拟合量子门的玻恩概率直接采样",
     "Coherent parity · Peak parity rank {}": "相干奇偶校验 · 峰值秩 {}",
     "Householder QR · {} crossings · Peak columns {}": "豪斯霍尔德 QR 分解 · {} 个跨块连接 · 最大列数 {}",
     "Global parity": "全局奇偶校验",

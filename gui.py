@@ -451,6 +451,8 @@ class _StudioJobs:
                             notes.append(Message("Coherent parity · Peak parity rank {}", rank))
                         qr = [info for info in parity if "householder_columns" in info]
                         if qr:
+                            if len(qr) == len(registers) and temp == 1.:
+                                notes = ["Triple · Direct Born sampling from fitted gates"]
                             notes.append(Message("Householder QR · {} crossings · Peak columns {}",
                                                  sum(info["householder_crossings"] for info in qr),
                                                  max(info["householder_columns"] for info in qr)))

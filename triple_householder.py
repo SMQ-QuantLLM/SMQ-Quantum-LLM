@@ -63,16 +63,22 @@ def _local(block, stride, matrix):
     pairs[:, 1] = matrix[1, 0] * zero + matrix[1, 1] * one
 
 
+def _phase_qr(block, bit, *, check=False):
+    """Keep the coefficient maps for both S and its conjugate."""
+    phase = np.where(np.arange(len(block)) & bit, 1j, 1.)[:, None]
+    x = np.concatenate((phase * block, phase.conj() * block), axis=1)
+    q, triangular = np.linalg.qr(x, mode="reduced")
+    residual = float(np.max(np.abs(x - q @ triangular))) if check else 0.
+    return np.ascontiguousarray(q), triangular, residual
+
+
 def _cross(left, right, a, b):
     # CZ = ((1-i) S x S + (1+i) S* x S*) / 2, with S = diag(1,i).
     # Place the smaller block on the QR side, even for reversed operands.
     if len(left) > len(right):
         right, left = _cross(right, left, b, a)
         return left, right
-    phase = np.where(np.arange(len(left)) & a, 1j, 1.)[:, None]
-    x = np.concatenate((phase * left, phase.conj() * left), axis=1)
-    q, triangular = np.linalg.qr(x, mode="reduced")
-    del x
+    q, triangular, _ = _phase_qr(left, a)
     phase = np.where(np.arange(len(right)) & b, 1j, 1.)[:, None]
     phase *= .5 - .5j
     columns = right.shape[1]
@@ -80,7 +86,7 @@ def _cross(left, right, a, b):
     np.multiply(phase, right, out=y[:, :columns])
     np.multiply(phase.conj(), right, out=y[:, columns:])
     # This is a bilinear amplitude. Conjugation only enters the Born rule.
-    return np.ascontiguousarray(q), np.ascontiguousarray(y @ triangular.T)
+    return q, np.ascontiguousarray(y @ triangular.T)
 
 
 def _evolve(n, cut, ops):

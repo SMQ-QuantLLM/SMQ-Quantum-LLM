@@ -365,6 +365,29 @@ class LLMQuantumSimulator:
             raise AmplitudesUnavailable("No supported Triple sign plan fits the workspace.")
         return plan
 
+    @torch.no_grad()
+    def triple_householder_blocks(self, circuit, *, row_width, block_shape=(2, 4),
+                                  probes=8, seed=803, signs=None):
+        """Reconstruct local QR responses on a row-major grid.
+
+        Supply a matrix of shared +/-1 signs to select specific histories,
+        or use probes and seed for reproducible random assignments. These
+        results check local amplitudes and do not constitute global shots.
+        """
+        from .triple_block_qr import block_responses
+        from .triple_correction import _sign_ops
+
+        n = circuit_num_qubits(circuit)
+        reg = TripleRegister(range(n), "cpu")
+        self._predict_operators(reg, *self.tok.tokenize_circuit(circuit, n)[1:])
+        stream = reg.predicted_stream
+        available = reg.budget - stream.nbytes
+        fitted = _sign_ops(getattr(self.model, "triple_correction", None), n, stream, available)
+        if fitted is None:
+            raise AmplitudesUnavailable("No supported Triple phase stream fits the workspace")
+        ops, _, _, reserve = fitted
+        return block_responses(n, ops, available - reserve, row_width, block_shape, probes, seed, signs)
+
     def triple_strip_plan(self, circuit, *, strip_rows: int | None = None):
         """Plan a streamed amplitude sum on a repeated four-layer CZ grid.
 
