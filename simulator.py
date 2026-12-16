@@ -185,6 +185,28 @@ class LLMQuantumSimulator:
             _, u1, u2 = self.model.synthesize_gates(gates, params)
             reg.apply(torch.from_numpy(wires[start:end])[None], u1, u2, last=end == len(ids))
 
+    def _predict_registers(self, circuit, n):
+        """Partition direct amplitude queries the same way as shot evolution."""
+        _, ids, wires, angles = self.tok.tokenize_circuit(circuit, n)
+
+        def predict(width, gates, local, params):
+            reg = TripleRegister(range(width), "cpu")
+            self._predict_operators(reg, gates, local, params)
+            reg.finish(direct_only=True)
+            return reg
+
+        groups = _independent_registers(n, torch.from_numpy(wires))
+        if not groups:
+            return [(slice(None), predict(n, ids, wires, angles))]
+        parts, shared = [], {}
+        for group, indices, local in groups:
+            gates, params = ids[indices], angles[indices]
+            key = (len(group), gates.tobytes(), local.tobytes(), params.tobytes())
+            if key not in shared:
+                shared[key] = predict(len(group), gates, local, params)
+            parts.append((torch.tensor(group, device="cpu"), shared[key]))
+        return parts
+
     def _amplitude_registers(self, circuit, n, state):
         """Reuse the learned registers, or synthesize only the gates for Triple."""
         if state is None:
@@ -196,21 +218,7 @@ class LLMQuantumSimulator:
                 if not self.model.training and cached is not None and cached[0] is circuit and cached[1] == key:
                     return cached[2]
                 self._amplitude_cache = None
-                # Use the same wire partition as evolution even when the first
-                # request is for amplitudes and no shots have been drawn.
-                _, ids, wires, angles = self.tok.tokenize_circuit(circuit, n)
-                groups = _independent_registers(n, torch.from_numpy(wires))
-                parts, shared = [], {}
-                for group, indices, local in groups or [(range(n), slice(None), wires)]:
-                    gates, params = ids[indices], angles[indices]
-                    signature = (len(group), gates.tobytes(), local.tobytes(), params.tobytes()) if groups else None
-                    reg = shared.get(signature)
-                    if reg is None:
-                        reg = TripleRegister(range(len(group)), "cpu")
-                        self._predict_operators(reg, gates, local, params)
-                        reg.finish(direct_only=True)
-                        shared[signature] = reg
-                    parts.append((torch.tensor(group) if groups else slice(None), reg))
+                parts = self._predict_registers(circuit, n)
                 if not self.model.training:
                     self._amplitude_cache = circuit, key, parts
                 return parts

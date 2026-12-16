@@ -197,27 +197,47 @@ def _interaction_weights(links, gates):
     return weights
 
 
-def _supports(links, order, available, gates=()):
+def _supports(links, order, available, gates=(), *, with_cache=False):
     """Reserve whole groups with their faces before growing the next frontier."""
-    cost = [0] + [(32 + 24 * k) * 3**k + 128 for k in range(1, order + 1)]
+    # Each k-wire group owns 3**k float64 values. Each incident wire has
+    # one column of four int32 indices (I,X,Y,Z) per orientation of the
+    # other k-1 wires. Also allow for the group key, offsets and wire lists.
+    columns = [0] + [3**k for k in range(order)]
+    cost = [0] + [(24 + 16*k) * columns[k] + 384 + 24*k for k in range(1, order + 1)]
+    # Only the active gate uses temporary pair slots, aligned faces, gather
+    # buffers and transfer products. Reserve for two endpoints at peak width
+    # (32 float64-equivalent entries per endpoint and suffix column).
+    scratch = 2 * 32 * 8
     singles = {(i,) for i in range(len(links))}
-    free = available - len(singles) * cost[1]
+    free = available - len(singles) * cost[1] - scratch
     if free < 0:
         raise TensorBudgetExceeded("Triple single-wire moments exceed the remaining register workspace.")
     seen = singles | {()}
     remaining = free
+    widths = [1] * len(links)
+    peak = 1
 
     def reserve(group):
-        nonlocal remaining
+        nonlocal remaining, peak
         if group in seen:
             return True
         if cost[len(group)] > remaining:
             return False
         new = [face for k in range(2, len(group) + 1)
                for face in combinations(group, k) if face not in seen]
-        amount = sum(cost[len(face)] for face in new)
+        growth = dict.fromkeys(group, 0)
+        amount = 0
+        for face in new:
+            amount += cost[len(face)]
+            for i in face:
+                growth[i] += columns[len(face)]
+        next_peak = max(peak, max(widths[i] + extra for i, extra in growth.items()))
+        amount += scratch * (next_peak - peak)
         if amount > remaining:
             return False
+        for i, extra in growth.items():
+            widths[i] += extra
+        peak = next_peak
         seen.update(new)
         remaining -= amount
         return True
@@ -248,6 +268,8 @@ def _supports(links, order, available, gates=()):
         # around each wire. Never construct the dense set of candidate tuples.
         seen = singles | {()}
         remaining = free
+        widths = [1] * len(links)
+        peak = 1
         weights = _interaction_weights(links, gates)
         neighbors = [sorted(row, key=lambda j: (-row[j], abs(i - j), j))
                      for i, row in enumerate(weights)]
@@ -269,7 +291,10 @@ def _supports(links, order, available, gates=()):
                 for q, weight in weights[j].items():
                     if q not in region:
                         scores[q] = scores.get(q, 0.) + weight
-    return sorted(seen, key=lambda x: (len(x), x)), limited
+    groups = sorted(seen, key=lambda x: (len(x), x))
+    if with_cache:
+        return groups, limited, remaining
+    return groups, limited
 
 
 class _Axes:
@@ -304,6 +329,12 @@ class _Axes:
             grid = self.grids[len(group)].transpose(perm)
             parts.append((grid + self.offset[group]).reshape(3**len(front), -1))
         return np.hstack(parts)
+
+    def pair_bytes(self, a, b):
+        """Bytes retained between gates for this ordered pair."""
+        slots, faces = self.pairs.get((a, b), (None, ()))
+        arrays = faces + self.crossings.get((a, b), ())
+        return sum(x.nbytes for x in arrays) + (0 if slots is None else slots.nbytes)
 
     def _crossing(self, a, b):
         rest = [tuple(i for i in group if i != a and i != b)
@@ -470,7 +501,8 @@ class TripleMoments:
                 RuntimeWarning, stacklevel=3,
             )
             return
-        groups, self.limited = _supports(links, min(order, self.n), available, gates)
+        groups, self.limited, cache_free = _supports(
+            links, min(order, self.n), available, gates, with_cache=True)
         self.max_order = len(groups[-1])
         if self.limited:
             warnings.warn(
@@ -484,6 +516,7 @@ class TripleMoments:
             axes.values[axes.local[i][1:]] *= bloch[:, None]
         transfers = {}
         uses = Counter((a, b) for a, b, _ in gates if b is not None)
+        cached = {}
         for a, b, matrix in gates:
             if matrix is None:
                 axes.cz(a, b)
@@ -497,13 +530,22 @@ class TripleMoments:
                     axes.pair(a, b, transfers[key])
             if b is not None:
                 uses[a, b] -= 1
-                if self.limited or not uses[a, b]:
-                    axes.pairs.pop((a, b), None)
-                    axes.crossings.pop((a, b), None)
+                # A repeated edge may keep its indexing arrays only in the
+                # space left after all groups and the next gate's scratch.
+                cache_free += cached.pop((a, b), 0)
+                if uses[a, b] and not self.limited:
+                    size = axes.pair_bytes(a, b)
+                    if size <= cache_free:
+                        cached[a, b] = size
+                        cache_free -= size
+                        continue
+                axes.pairs.pop((a, b), None)
+                axes.crossings.pop((a, b), None)
 
         # The last entry in each coordinate tensor is the all-Z direction.
         self.moments = {group: float(axes.values[pos + 3**len(group) - 1])
                         for group, pos in axes.offset.items() if group}
+        del axes, groups
         self.l1 = fsum(map(abs, self.moments.values()))
         if not np.isfinite(self.l1):
             raise ValueError("Nonfinite Triple moments")

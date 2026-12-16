@@ -6,7 +6,7 @@ including the complex phase of every selected rotation and Pauli product.
 """
 
 from itertools import chain
-from math import cos, expm1, log, pi, remainder, sin, sqrt
+from math import cos, expm1, fsum, log, pi, remainder, sin, sqrt
 
 import numpy as np
 import torch
@@ -260,6 +260,32 @@ def _coordinates(rotations, zs):
     return pivots, frame, selectors, hidden
 
 
+def _measured_flips(rotations, zs, frame, pivots):
+    """Reduce commuting X rotations modulo the X parities fixed by the output.
+
+    In the output bra, a measured X product equals its signed eigenvalue.
+    Rotations that differ by that product therefore share one angle sum.
+    Only use independent residual flips, so no crossing needs projection.
+    """
+    if not frame or any(zs[i][1] for i in frame) or any(axis[1] for axis, _ in rotations):
+        return None
+    m = len(rotations)
+    mask = (1 << m) - 1
+    negative = sum(1 << i for i in frame if zs[i][2] == 2)
+    groups = {}
+    for (x, _, r), angle in rotations:
+        indices = 0
+        while x:
+            row, combination = pivots[x.bit_length() - 1]
+            x ^= row
+            indices ^= combination
+        flip = indices & mask
+        if flip.bit_count() > 1:
+            return None
+        groups.setdefault(flip, []).append((indices >> m, -angle if r == 2 else angle))
+    return m, negative, groups
+
+
 def _factors(rotations, zs, word, frame, selectors):
     """Low table bit selects the Pauli, high bit gives the Z/X crossing sign."""
     m = len(rotations)
@@ -367,6 +393,14 @@ class AmplitudePlan:
             raise _TooWide
         self.pivots, frame, selectors, hidden = _coordinates(rotations, zs)
         self.logmag = -.5 * len(frame) * log(2.)
+        self.measured = None
+        if hidden and not fold:
+            self.measured = _measured_flips(rotations, zs, frame, self.pivots)
+            if self.measured is not None:
+                self.code = []
+                self.reference, anchor = _anchor(n, gates)
+                self.phase = phase * scalar * anchor
+                return
         if fold:
             # The only remaining ambiguity is the intersection of the
             # rotation span and the measurement frame. Solve it once.
@@ -428,6 +462,29 @@ class AmplitudePlan:
             solution ^= pivot[1]
         phase = self.phase * 1j ** ((r + 2 * (z & x).bit_count()) % 4)
         logmag = self.logmag
+
+        if self.measured is not None:
+            m, negative, groups = self.measured
+            signs = output ^ negative
+            if ((solution >> m) & signs).bit_count() & 1:
+                phase = -phase
+            for flip, terms in groups.items():
+                angle = fsum(-t if (wires & signs).bit_count() & 1 else t for wires, t in terms)
+                # Reduce modulo a full spinor period. Preserve exact zeros
+                # and the minus sign from a 2π rotation.
+                angle = remainder(angle, 4.)
+                c = 0. if abs(angle) == 1 else cos(.5 * pi * angle)
+                s = 0. if abs(angle) == 2 else -1j * sin(.5 * pi * angle)
+                if not flip:
+                    phase *= c + s
+                    continue
+                value = s if solution & flip else c
+                scale = abs(value)
+                if not scale:
+                    return -np.inf, 1.
+                logmag += log(scale)
+                phase *= value / scale
+            return logmag, phase
 
         def shift(factor):
             bit, crossing, wire, _ = factor
