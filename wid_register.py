@@ -580,16 +580,23 @@ def _rank_outputs(candidates, n, limit):
     return words, np.array([amp for _, _, amp in best], dtype=">c16")
 
 
-def _probable_half_cutoff(magnitudes, n):
+def _probable_half_cutoff(bits, magnitudes):
     """Estimate the median over basis words from probability-weighted draws.
 
     For X drawn with probability p, E[1{p(X) >= t} / (2**n * p(X))]
     counts the fraction of all words above t, for t > 0. Scaling amplitudes
     before squaring keeps the estimate usable beyond 1024 wires.
     """
-    ordered = np.sort(magnitudes)[::-1]
-    if not np.all(np.isfinite(ordered)) or not ordered[0]:
+    n = bits.shape[1]
+    if not np.all(np.isfinite(magnitudes)) or not np.any(magnitudes):
         raise FloatingPointError("Cannot estimate the Wid probability cutoff from these amplitudes.")
+    # If the pilot covers the entire basis, each distinct word has one vote.
+    if n < len(magnitudes).bit_length():
+        _, first = np.unique(np.packbits(bits, axis=1), axis=0, return_index=True)
+        if len(first) == 1 << n:
+            middle = len(first) // 2
+            return np.partition(magnitudes[first], middle)[middle]
+    ordered = np.sort(magnitudes)[::-1]
     with np.errstate(divide="ignore", over="ignore"):
         weights = (1. / np.ldexp(ordered, n // 2))**2
     if n % 2:
@@ -601,7 +608,7 @@ def _probable_half_cutoff(magnitudes, n):
 
 def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *, packed_digits):
     """Reconstruct the oracle record from packed digits or bounded group distributions."""
-    from .wid_jump import _bits_for_words, _draw_indices, _PathPopulation
+    from .wid_jump import _bits_for_words, _draw_indices, _PackedRows, _PathPopulation
 
     # Equal programs share digits, but every group has its own RNG column.
     tables = {}
@@ -614,7 +621,8 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
 
     rng = np.random.default_rng(seed % (1 << 64))
     projected = not packed_digits and any(group.projected for _, group in factors)
-    probable_half = projected and any(isinstance(group.basis, _PathPopulation) for _, group in factors)
+    probable_half = projected and any(isinstance(group.basis, (_PathPopulation, _PackedRows))
+                                      for _, group in factors)
     cutoff = None
     archive = bytearray()
     candidates = {}
@@ -648,8 +656,12 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
             # proposals to replace rejections without cloning the winners.
             magnitudes = np.abs(amps)
             if cutoff is None:
-                cutoff = _probable_half_cutoff(magnitudes, n)
+                cutoff = _probable_half_cutoff(bits, magnitudes)
+                # A phase-only suffix can move ties by a few ulps.
+                cutoff *= 1 - 16 * np.finfo(float).eps
             keep = np.flatnonzero(magnitudes >= cutoff)[:remaining]
+            if not len(keep):
+                continue
             bits, amps = bits[keep], amps[keep]
         remaining -= len(amps)
         packed = np.packbits(bits, axis=1)
@@ -713,7 +725,8 @@ def _finish_ranked(candidates, archive, n, top, size, address, *, projected, pro
         return _ranked_record(n, words, amps, projected=projected, probable_half=probable_half)
     payload = _ARCHIVE_LAYOUT.pack(size, n, len(amps)) + words + amps.tobytes()
     tag = _PROJECTED_RANKED_SHOTS if projected else _RANKED_SHOTS
-    return _pack(_HALF_RANKED_SHOTS if probable_half else tag, payload + archive + address.to_bytes(size, "big"))
+    return _pack(_HALF_RANKED_SHOTS if probable_half else tag,
+                 payload + archive + address.to_bytes(size, "big"))
 
 
 def _readout(factors, gates, n, shots, seed, top, size, address,
