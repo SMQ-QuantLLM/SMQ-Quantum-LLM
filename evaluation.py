@@ -565,7 +565,7 @@ def _sample_counts_from_state(
     width_max = max(local[0].size(1) for _, local in register_states(state))
     eff_batch = max(1, min(batch, (1 << 14) // max(1, width_max)))
     samplers = {}
-    direct = {}
+    direct_views = {}
     for _, local in register_states(state):
         if isinstance(local[1], TensorRegister):
             readout = local[1]
@@ -573,17 +573,19 @@ def _sample_counts_from_state(
             if use_triple:
                 if model.training or local[0].dtype != torch.float32:
                     raise ValueError("Triple sampling requires float32 inference")
-                readout = local[1].sampling_view(
-                    triple_moments, coherent=triple_coherent,
-                    correction=getattr(model, "triple_correction", None),
-                    sign_sampler=sign_sampler, direct=temp == 1.,
-                )
+                readout = direct_views.get(id(local[1]))
+                if readout is None:
+                    readout = local[1].sampling_view(
+                        triple_moments, coherent=triple_coherent,
+                        correction=getattr(model, "triple_correction", None),
+                        sign_sampler=sign_sampler, direct=temp == 1.,
+                    )
                 signs = sign_sampler is not None and isinstance(readout, SignReadout)
                 if signs and sign_info is not None:
                     sign_info.append(dict(sweeps=readout.sweeps, crossings=readout.crossings,
                                           pairs=readout.pairs, factor_bytes=readout.factor_bytes))
                 if signs or (temp == 1. and hasattr(readout, "draw_batches")):
-                    direct[id(local[1])] = readout
+                    direct_views[id(local[1])] = readout
                     eff_batch = min(eff_batch, readout.draw_batch)
                     continue
             eff_batch = min(eff_batch, readout.readout_batch)
@@ -592,19 +594,23 @@ def _sample_counts_from_state(
                 samplers[id(local[1])] = _GeometrySampler(
                     model, local, temp, readout=readout, enforce_parities=use_triple
                 )
-    # Keep a single NumPy stream across direct registers so identical
-    # subcircuits get independent draws. Other samplers use the Torch RNG.
-    if direct:
+    # Identical subcircuits share a readout plan. Each wire group needs
+    # its own iterator for all shots, drawing from the same seeded RNG.
+    draws = {}
+    if direct_views:
         rng = np.random.default_rng(gen.initial_seed())
-        direct = {key: view.draw_batches(shots, eff_batch, rng, device) for key, view in direct.items()}
+        for group, (_, local) in enumerate(register_states(state)):
+            view = direct_views.get(id(local[1]))
+            if view is not None:
+                draws[group] = view.draw_batches(shots, eff_batch, rng, device)
     counts = Counter()
     done = 0
     while done < shots:
         b = min(eff_batch, shots - done)
         bits = torch.zeros((b, n), dtype=torch.long, device=device)
-        for wires, local in register_states(state):
-            if id(local[1]) in direct:
-                bits[:, wires] = next(direct[id(local[1])])
+        for group, (wires, local) in enumerate(register_states(state)):
+            if group in draws:
+                bits[:, wires] = next(draws[group])
                 continue
             sampler = samplers.get(id(local[1]))
             if sampler is not None:
