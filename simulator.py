@@ -21,11 +21,11 @@ from .evaluation import (
     sample_bitstrings_stream,
 )
 from .gates import circuit_num_qubits, count_gate_ops
-from .model import QuantumLLM, register_states
+from .model import QuantumLLM, _independent_registers, register_states
 from .qasm import _LazyInstructions, circuit_from_qasm
 from .tetrahedron import TetrahedralMap
 from .tokenizer import CircuitTokenizer
-from .triple_amplitudes import AmplitudesUnavailable
+from .triple_amplitudes import AmplitudePlan, AmplitudesUnavailable
 from .triple_correction import CoherentSigns, block_plan
 from .triple_register import TripleRegister
 from .utils import default_device
@@ -194,14 +194,26 @@ class LLMQuantumSimulator:
             else:
                 cached = self._amplitude_cache
                 if not self.model.training and cached is not None and cached[0] is circuit and cached[1] == key:
-                    return [(slice(None), cached[2])]
+                    return cached[2]
                 self._amplitude_cache = None
-                reg = TripleRegister(range(n), "cpu")
-                self._predict_operators(reg, *self.tok.tokenize_circuit(circuit, n)[1:])
-                reg.finish(direct_only=True)
+                # Use the same wire partition as evolution even when the first
+                # request is for amplitudes and no shots have been drawn.
+                _, ids, wires, angles = self.tok.tokenize_circuit(circuit, n)
+                groups = _independent_registers(n, torch.from_numpy(wires))
+                parts, shared = [], {}
+                for group, indices, local in groups or [(range(n), slice(None), wires)]:
+                    gates, params = ids[indices], angles[indices]
+                    signature = (len(group), gates.tobytes(), local.tobytes(), params.tobytes()) if groups else None
+                    reg = shared.get(signature)
+                    if reg is None:
+                        reg = TripleRegister(range(len(group)), "cpu")
+                        self._predict_operators(reg, gates, local, params)
+                        reg.finish(direct_only=True)
+                        shared[signature] = reg
+                    parts.append((torch.tensor(group) if groups else slice(None), reg))
                 if not self.model.training:
-                    self._amplitude_cache = circuit, key, reg
-                return [(slice(None), reg)]
+                    self._amplitude_cache = circuit, key, parts
+                return parts
         return [(w.cpu() if torch.is_tensor(w) else w, local[1])
                 for w, local in register_states(state)]
 
@@ -246,13 +258,20 @@ class LLMQuantumSimulator:
                               RuntimeWarning, stacklevel=2)
 
         readers = []
+        prepared = {}
         sign_work = 0
         for wires, reg in parts:
             if isinstance(reg.geometry, TetrahedralMap):
                 readers.append((wires, reg))
                 continue
-            plan = reg.neural_amplitude_plan(
-                max_bond, correction=getattr(self.model, "triple_correction", None))
+            # A repeated register has the same complex response, but each
+            # occurrence still reads its own wires and contributes a factor.
+            plan = prepared.get(reg)
+            if plan is None:
+                plan = reg.neural_amplitude_plan(
+                    max_bond, correction=getattr(self.model, "triple_correction", None))
+                if isinstance(plan, AmplitudePlan):
+                    prepared[reg] = plan
             if isinstance(plan, CoherentSigns):
                 # When local responses are cheap, finish all signs in one
                 # batched sweep and skip the phase-free sampler preview.

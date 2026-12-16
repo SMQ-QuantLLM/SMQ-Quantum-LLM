@@ -609,6 +609,21 @@ def _regrouped_plan(zs, packets, available, frame, max_bond):
     return plan
 
 
+def _prefer_fold(code, packets):
+    """Compare one endpoint sum with folding all rotations once, before allocating tables."""
+    peak = max((width for width, _ in code), default=0)
+    if peak <= 1:
+        return False
+    # Including deterministic rotations gives a conservative upper bound.
+    # Each folded rotation visits every flip pattern. At the endpoint the
+    # remaining sum is over a subspace of those same patterns.
+    rank = len(_pivots(x for (x, _, _), _ in chain.from_iterable(packets)))
+    if rank >= peak:
+        return False
+    fold_work = (sum(map(len, packets)) + 1) << rank
+    return fold_work < sum(len(factors) << width for width, factors in code)
+
+
 def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None, correction=None):
     budget = available
     frame = {}
@@ -621,6 +636,10 @@ def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None, cor
                                      (op.numpy() for op in stream.operators), frame=frame,
                                      expand=neural)
         plan = AmplitudePlan(zs, packets, available=available, **frame)
+        if neural and _prefer_fold(plan.code, packets):
+            # The larger schedule fits, but would be repeated for every word.
+            del plan
+            plan = AmplitudePlan(zs, packets, available=available, fold=True, **frame)
         plan.error = error
         return plan
     except _Unsupported as exc:
