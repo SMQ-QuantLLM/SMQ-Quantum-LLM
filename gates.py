@@ -234,15 +234,14 @@ def _is_ccx_block(op) -> bool:
 def _is_inverse_gate(prev, cur) -> bool:
     pname, pqs, pps = prev
     cname, cqs, cps = cur
-    if _is_ccx_block(prev) and _is_ccx_block(cur):
-        # The two controls are interchangeable, the target is fixed.
-        return pqs == cqs or pqs == (cqs[1], cqs[0], cqs[2])
+    if pname == "_PHASE_BLOCK":
+        if _is_ccx_block(prev) and _is_ccx_block(cur):
+            # The two controls are interchangeable, the target is fixed.
+            return pqs == cqs or pqs == (cqs[1], cqs[0], cqs[2])
+        # Never confuse a protected CCZ with a CCX on the same wires.
+        return prev == cur
     if tuple(pqs) != tuple(cqs):
         return False
-    if pname == "_PHASE_BLOCK":
-        # Both CCX and H·CCX·H are self-inverse. Their wires alone
-        # cannot tell them apart, so match the entire protected block.
-        return prev == cur
     if len(pqs) == 1:
         if pname in _SELF_INV_1Q:
             return cname == pname
@@ -306,9 +305,9 @@ class _StreamingSimplifier:
         return st or []
 
     def _inverse(self, cur):
-        """Find a cancellable slot and any CZ left by Toffoli conjugation."""
+        """Find a cancellable slot and the parity of target Z gates crossed."""
         candidate = None
-        target = cur[1][-1] if _is_ccx_block(cur) else None
+        target = cur[1][-1] if cur[0] == "CX" or _is_ccx_block(cur) else None
         kickback = False
         # Start on the shortest stack so a fresh target of a common control
         # immediately rules out cancellation.
@@ -319,9 +318,9 @@ class _StreamingSimplifier:
                 if prev is None:
                     continue
                 if q == target and prev[0] == "Z":
-                    # CCX Z_t CCX = Z_t CZ_ab. Leave Z_t in place. Every
-                    # other crossed gate must commute on all shared wires,
-                    # so the control phases can be combined at the end.
+                    # CCX Z_t CCX = Z_t CZ_ab and CX Z_t CX = Z_t Z_a.
+                    # Leave Z_t in place. All other crossed gates must
+                    # commute with the controlled X and the control phase.
                     kickback = not kickback
                     continue
                 if _is_inverse_gate(prev, cur):
@@ -334,6 +333,9 @@ class _StreamingSimplifier:
                         return None
                     candidate = sid
                     break
+                # A surviving Z can sit between diagonal inverses on one wire.
+                if basis == "Z" and prev[0] == "Z":
+                    continue
                 if basis is None or prev[1] == cur[1] or _wire_basis(prev, q) != basis:
                     return None
             else:
@@ -350,7 +352,7 @@ class _StreamingSimplifier:
             del self.alive[cand]
             del self.slots[cand]
             if kickback:
-                return self.push(("CZ", qset[:2], ()))
+                return self.push(("Z" if name == "CX" else "CZ", qset[:-1], ()))
         else:
             sid = self.next_slot
             self.next_slot += 1
@@ -388,10 +390,26 @@ class _StreamingSimplifier:
         return out
 
 
+def _controlled_phases(blocks):
+    """Expose H(target) CX H(target) as CZ after protecting Toffoli blocks."""
+    pending = deque()
+    for op in blocks:
+        pending.append(op)
+        if len(pending) == 3:
+            first, middle, last = pending
+            if (first[0] == "H" and first == last and middle[0] == "CX"
+                    and first[1][0] == middle[1][1]):
+                yield "CZ", middle[1], ()
+                pending.clear()
+            else:
+                yield pending.popleft()
+    yield from pending
+
+
 def iter_simplified_ops(ops, window: int = STREAM_SIMPLIFY_WINDOW):
-    """Cancel inverses without dismantling complete Toffoli phase blocks."""
+    """Cancel inverses and preserve phase kickback from controlled X gates."""
     simplifier = _StreamingSimplifier(window)
-    for op in _phase_blocks(ops):
+    for op in _controlled_phases(_phase_blocks(ops)):
         for item in simplifier.push(op):
             yield from _expand_block(item)
     for item in simplifier.flush():
