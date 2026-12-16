@@ -282,12 +282,13 @@ def _wire_basis(op, q):
 
 
 STREAM_SIMPLIFY_WINDOW = int(os.environ.get("SMQ_STREAM_SIMPLIFY_WINDOW", "16384"))
+_BLOCK_LOOKAHEAD = 17  # H, the 15 Toffoli primitives, H
 
 
 class _StreamingSimplifier:
     """Incremental ``simplify_gate_ops`` with a bounded look-back window."""
 
-    __slots__ = ("window", "slots", "alive", "per_q", "next_slot", "_changed")
+    __slots__ = ("window", "slots", "alive", "per_q", "next_slot", "_first_removed")
 
     def __init__(self, window: int = STREAM_SIMPLIFY_WINDOW) -> None:
         self.window = int(window)
@@ -295,7 +296,7 @@ class _StreamingSimplifier:
         self.alive: dict[int, None] = {}
         self.per_q: dict[int, list[int]] = {}
         self.next_slot = 0
-        self._changed = False
+        self._first_removed: int | None = None
 
     def _clean(self, q: int) -> list[int]:
         st = self.per_q.get(q)
@@ -352,7 +353,8 @@ class _StreamingSimplifier:
             cand, kickback = match
             del self.alive[cand]
             del self.slots[cand]
-            self._changed = True
+            if self._first_removed is None or cand < self._first_removed:
+                self._first_removed = cand
             if kickback:
                 self._insert(("Z" if name == "CX" else "CZ", qset[:-1], ()))
         else:
@@ -367,9 +369,22 @@ class _StreamingSimplifier:
         # A cancellation can leave earlier gates adjacent, e.g. two Zs
         # stranded by kickback. Each changed pass removes at least one
         # primitive, even when it also inserts a control phase.
-        while self._changed:
-            self._changed = False
-            pending = self._drain()
+        while self._first_removed is not None:
+            first = self._first_removed
+            self._first_removed = None
+            # Replay only the affected suffix, including enough preceding
+            # blocks for a new pattern spanning the gap. The intact prefix
+            # stays indexed, so a match can still reach any earlier wire.
+            pending = deque()
+            overlap = 0
+            while self.alive and overlap < _BLOCK_LOOKAHEAD - 1:
+                sid, _ = self.alive.popitem()
+                item = self.slots.pop(sid)
+                for q in item[1]:
+                    self._clean(q)
+                pending.appendleft(item)
+                if sid < first:
+                    overlap += 1
             primitives = (op for item in pending for op in _expand_block(item))
             for op in _controlled_phases(_phase_blocks(primitives)):
                 self._insert(op)
@@ -401,9 +416,6 @@ class _StreamingSimplifier:
 
     def flush(self) -> list:
         self._settle()
-        return self._drain()
-
-    def _drain(self) -> list:
         out = [self.slots[sid] for sid in self.alive]
         self.slots.clear()
         self.alive.clear()
@@ -449,7 +461,7 @@ def _expand_block(item):
 def _phase_blocks(ops):
     """Protect both CCX and H CCX H using at most 17 primitive lookahead slots."""
     source = iter(ops)
-    pending = deque(islice(source, 17))
+    pending = deque(islice(source, _BLOCK_LOOKAHEAD))
     while pending:
         if pending[0][0] == "H" and len(pending) >= 15:
             for j in (1, 0):
@@ -468,4 +480,4 @@ def _phase_blocks(ops):
                 yield pending.popleft()
         else:
             yield pending.popleft()
-        pending.extend(islice(source, 17 - len(pending)))
+        pending.extend(islice(source, _BLOCK_LOOKAHEAD - len(pending)))
