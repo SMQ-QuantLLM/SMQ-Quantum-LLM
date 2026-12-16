@@ -293,10 +293,7 @@ class _StudioJobs:
             if now - last < .2:
                 return
             last = now
-            if kind == "tiles":
-                note = Message("Wid Step · Approximate · Tiled interference · Gate {:,} of {:,}",
-                               index + 1, size)
-            elif kind == "blocks":
+            if kind == "blocks":
                 note = Message("Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time",
                                index + 1, size)
             elif kind == "gates":

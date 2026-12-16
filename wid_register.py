@@ -656,7 +656,7 @@ def _sparse_ranking(factors, gates, n, top):
 
 def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *, packed_digits):
     """Reconstruct the oracle record from packed digits or bounded group distributions."""
-    from .wid_jump import _bits_for_words, _draw_indices, _PackedRows, _PathPopulation
+    from .wid_jump import _bits_for_words, _draw_indices, _PathPopulation
 
     if not shots and not packed_digits:
         ranking = _sparse_ranking(factors, gates, n, top)
@@ -674,8 +674,7 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
 
     rng = np.random.default_rng(seed % (1 << 64))
     projected = not packed_digits and any(group.projected for _, group in factors)
-    probable_half = projected and any(isinstance(group.basis, (_PathPopulation, _PackedRows))
-                                      for _, group in factors)
+    probable_half = projected and any(isinstance(group.basis, _PathPopulation) for _, group in factors)
     cutoff = None
     archive = bytearray()
     candidates = {}

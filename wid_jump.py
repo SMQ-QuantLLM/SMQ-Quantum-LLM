@@ -950,162 +950,6 @@ class _CoherentRows:
         return bits.astype(np.uint8), values
 
 
-def _coherent_tiles(ops, n, width):
-    """Fuse disjoint gates while keeping every dependency in circuit order."""
-    # Sixteen adjacent amplitudes share a scale and always move together.
-    inner = set(range(n - 4, n))
-
-    def offsets(wires):
-        codes = np.arange(1 << len(wires), dtype=np.int32)
-        result = np.zeros_like(codes)
-        for i, q in enumerate(sorted(wires, reverse=True)):
-            result |= ((codes >> i) & 1) << (n - 5 - q)
-        return result
-
-    pending = ops
-    while pending:
-        chosen, blocked = inner.copy(), set()
-        active, later = [], []
-        for op in pending:
-            wires = op[1]
-            if blocked.isdisjoint(wires) and len(chosen.union(wires)) <= width:
-                chosen.update(wires)
-                active.append(op)
-            else:
-                blocked.update(wires)
-                later.append(op)
-        if not active:
-            raise ValueError("A Wid gate exceeds the coherent tile width")
-        chosen.update(sorted(set(range(n)) - chosen)[:width - len(chosen)])
-        index = {q: i for i, q in enumerate(sorted(chosen))}
-        local = [(g, tuple(index[q] for q in qs), p) for g, qs, p in active]
-        yield local, offsets(set(range(n)) - chosen), offsets(chosen - inner)
-        pending = later
-
-
-class _PackedRows:
-    """Sum interfering transitions in complex64 tiles, rounding only between tiles.
-
-    Each block of 16 complex amplitudes takes 64, 33 or 15 bytes. Even the
-    smallest format keeps a slot for every basis word, so check the complete
-    storage requirement before construction. No disk spill or dense copy.
-    """
-    _shifts = np.arange(7, dtype=np.uint8)
-    _grid = np.array([complex(i // 11 - 5, i % 11 - 5) for i in range(121)], np.complex64)
-    _peaks = np.exp2((np.arange(256, dtype=np.float32) - 240) / 8)
-
-    @classmethod
-    def plan(cls, n, available):
-        if n < 7 or (available >> (n - 4)) < 15:
-            return None
-        # Prefer precision, then fuse as many gates as the workspace allows.
-        for block in (64, 33, 15):
-            for width in range(min(n, 16), 6, -1):
-                # Complex work tile, mixing and codec scratch, block indices and CDF.
-                scratch = (24 << width) + (16 << (n - width))
-                if (block << (n - 4)) + scratch <= available:
-                    return width, block
-        return None
-
-    def __init__(self, n, ops, plan, progress=None):
-        self.n = n
-        self.width, block = plan
-        self.data = np.empty((1 << (n - 4), block), np.uint8)
-        zero = np.zeros((1, 16), np.complex64)
-        self._store(slice(None), zero)
-        zero[0, 0] = 1
-        self._store(slice(0, 1), zero)
-        done = 0
-        for local, offsets, columns in _coherent_tiles(ops, n, self.width):
-            for i, offset in enumerate(offsets):
-                if progress and not i % 64:
-                    progress("tiles", done, len(ops), i, len(offsets))
-                idx = columns + offset
-                tile = self._load(idx)
-                _mix_rows(tile.reshape((1,) + (2,) * self.width), local, self.width)
-                self._store(idx, tile)
-                del tile
-            done += len(local)
-        # One mass per tile. Decode only the selected tiles when sampling.
-        self.cdf = np.empty(1 << (n - self.width), dtype=np.float64)
-        for i in range(len(self.cdf)):
-            values = self._tile(i).view(np.float32).ravel()
-            self.cdf[i] = np.einsum("i,i->", values, values, dtype=np.float64)
-            del values
-        np.cumsum(self.cdf, out=self.cdf)
-        if not np.isfinite(self.cdf[-1]) or self.cdf[-1] <= 0:
-            raise FloatingPointError("Invalid norm in packed Wid rows")
-        self.nbytes = self.data.nbytes + self.cdf.nbytes
-
-    def _store(self, idx, tile):
-        x = tile.view(np.float32)
-        block = self.data.shape[1]
-        if block == 64:
-            self.data[idx] = x.astype(np.float16).view(np.uint8)
-            return
-        # Store the local peak on a log scale with eight steps per octave.
-        peak = np.abs(x).max(axis=1)
-        # At int8 precision rounding the scale down can clip the largest
-        # component by several quantization steps. Round up in that format.
-        quantize = np.ceil if block == 33 else np.rint
-        level = quantize(np.log2(np.maximum(peak, 2.**-30)) * 8 + 240).clip(0, 255).astype(np.uint8)
-        limit = 127 if block == 33 else 5
-        x /= (self._peaks[level] / limit)[:, None]
-        np.rint(x, out=x)
-        np.clip(x, -limit, limit, out=x)
-        digits = x.astype(np.int8)
-        self.data[idx, -1] = level
-        if block == 33:
-            self.data[idx, :-1] = digits.view(np.uint8)
-            return
-        # The 11 by 11 signed grid fits in seven bits. Place every eighth
-        # code in the spare high bits of its seven neighbours.
-        code = (11 * digits[:, ::2] + digits[:, 1::2] + 60).astype(np.uint8).reshape(-1, 8)
-        packed = code[:, :7] | (((code[:, 7:] >> self._shifts) & 1) << 7)
-        self.data[idx, :-1] = packed.reshape(-1, 14)
-
-    def _load(self, idx):
-        rows = self.data[idx]
-        if rows.shape[1] == 64:
-            return rows.view(np.float16).astype(np.float32).view(np.complex64)
-        peaks = self._peaks[rows[:, -1], None]
-        if rows.shape[1] == 33:
-            tile = rows[:, :-1].view(np.int8).astype(np.float32).view(np.complex64)
-            tile *= peaks / 127
-            return tile
-        packed = rows[:, :-1].reshape(-1, 7)
-        code = np.empty((len(packed), 8), np.uint8)
-        code[:, :7] = packed & 127
-        code[:, 7] = ((packed >> 7) << self._shifts).sum(axis=1, dtype=np.uint8)
-        tile = self._grid[code].reshape(-1, 16)
-        tile *= peaks / 5
-        return tile
-
-    def _tile(self, i):
-        stride = 1 << (self.width - 4)
-        return self._load(slice(i * stride, (i + 1) * stride)).ravel()
-
-    def draw(self, rng, first):
-        groups = _draw_indices(self.cdf, first)
-        words = np.empty(len(first), np.int64)
-        amps = np.empty(len(first), complex)
-        order = groups.argsort()
-        start = 0
-        for i, stop in enumerate(np.bincount(groups).cumsum()):
-            if stop == start:
-                continue
-            idx = order[start:stop]
-            lower = self.cdf[i - 1] if i else 0.
-            residual = (first[idx] * self.cdf[-1] - lower) / (self.cdf[i] - lower)
-            tile = self._tile(i)
-            codes = _draw_indices(np.cumsum(np.abs(tile)**2, dtype=float), residual)
-            words[idx] = (i << self.width) | codes
-            amps[idx] = tile[codes]
-            start = stop
-        bits = (words[:, None] >> np.arange(self.n - 1, -1, -1)) & 1
-        return bits.astype(np.uint8), amps / np.sqrt(self.cdf[-1])
-
-
 def _cone_marginals(ops, paths, transfer, budget):
     """Replace uniform marginals on disjoint input cones with their gate probabilities.
 
@@ -1777,8 +1621,7 @@ def _seeded_program(ops, n):
 class _OracleGroup:
     """A group sampler. Leading outputs are chosen only after the joint draw."""
 
-    def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None,
-                 packed_bytes=0):
+    def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None):
         state = {0: (1, 0)}
         self.projected = False
         num = den = 1
@@ -1856,9 +1699,6 @@ class _OracleGroup:
                 echo = _cancel_inverses(ops, rounding=np.sqrt(np.finfo(float).eps))
                 if len(echo) < len(ops) and all(len(qs) == 1 for _, qs, _ in echo):
                     self.basis = _FinalBasis(n, echo, {0: (1, 0)}, 1, 1)
-                elif (plan := _PackedRows.plan(n, packed_bytes)) is not None:
-                    del merged, state
-                    self.basis = _PackedRows(n, ops, plan, progress)
                 else:
                     self.basis = _PathPopulation(n, state, prefix[idx+1:], tail,
                                                  program=ops, budget=budget or 0)
@@ -1894,20 +1734,15 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
     # Leave room for the mixing buffers, row CDFs and readout.
     if budget is None:
         budget = 3 * _ROW_BYTES
-    available = min(_ROW_BYTES, budget)
-    row_bytes = min(available, budget // 3)
+    row_bytes = min(_ROW_BYTES, budget // 3)
     factors = []
     for wires, ops in groups:
         key = tuple(ops)
         if key not in leaders:
             group = leaders[key] = _OracleGroup(
                 ops, row_bytes, seed=seed, budget=budget,
-                allow_estimates=allow_estimates, progress=progress, packed_bytes=available)
+                allow_estimates=allow_estimates, progress=progress)
             if isinstance(group.basis, _CoherentRows):
                 row_bytes -= group.basis.rows.nbytes
-                available -= group.basis.rows.nbytes
-            elif isinstance(group.basis, _PackedRows):
-                available -= group.basis.nbytes
-                row_bytes = min(row_bytes, available // 3)
         factors.append((wires, leaders[key]))
     return factors
