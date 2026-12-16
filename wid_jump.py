@@ -1008,6 +1008,75 @@ class _PackedRows:
         return bits.astype(np.uint8), amps / np.sqrt(self.cdf[-1])
 
 
+def _cone_marginals(ops, paths, transfer, budget):
+    """Replace uniform marginals on disjoint input cones with their gate probabilities.
+
+    If deleting the selected columns leaves distinct path words, the remaining
+    columns are orthogonal. A balanced final transfer then makes the joint
+    marginal on the deleted columns uniform, independently of path phases.
+    """
+    n = paths.shape[1]
+    # Use at most one MiB of coefficients per cone. Reserve room for mixing.
+    limit = min(16, (budget // (8 * 16)).bit_length() - 1)
+    if n <= 8 or limit < 1:
+        return []
+    cones = [1 << i for i in range(n)]
+    neighbours = [set() for _ in range(n)]
+    for _, qs, _ in ops:
+        mask = 0
+        for q in qs:
+            mask |= cones[q]
+        for q in qs:
+            cones[q] = mask
+            if len(qs) > 1:
+                neighbours[q].update(qs)
+    eligible = {q for q in range(n) if cones[q].bit_count() <= limit
+                and abs(abs(transfer[q, 0, 0])**2 - .5) < 1e-12}
+    used, selected, results = 0, set(), []
+    for root in sorted(eligible, key=lambda q: (cones[q].bit_count(), q)):
+        if used & cones[root]:
+            continue
+        active, targets, queue = 0, [], [root]
+        for q in queue:
+            if len(targets) == 8 or len(selected) + len(targets) >= n - 8:
+                break
+            if used & cones[q] or (active | cones[q]).bit_count() > limit:
+                continue
+            targets.append(q)
+            active |= cones[q]
+            queue.extend(sorted((neighbours[q] & eligible) - set(queue)))
+        if not targets:
+            break
+        # Run exactly the gates in the backward cone, in the original order.
+        live = sum(1 << q for q in targets)
+        wires = targets + sorted(set(_positions(active)) - set(targets))
+        local = {wire: j for j, wire in enumerate(wires)}
+        gates = []
+        for name, qs, params in reversed(ops):
+            mask = sum(1 << q for q in qs)
+            if live & mask:
+                live |= mask
+                gates.append((name, tuple(local[q] for q in qs), params))
+        ket = np.zeros((1,) + (2,) * len(wires), complex)
+        ket.flat[0] = 1
+        _mix_rows(ket, gates[::-1], len(wires))
+        table = ket.reshape(1 << len(targets), -1)
+        mass = np.sum(np.abs(table)**2, axis=1)
+        del ket, table
+        mass /= mass.sum()
+        if np.ptp(mass) < 1e-13:
+            continue
+        selected.update(targets)
+        results.append((targets, mass))
+        used |= active
+    if results:
+        rest = sorted(set(range(n)) - selected)
+        keys = np.packbits(paths[:, rest], axis=1)
+        if len(np.unique(keys, axis=0)) != len(paths):
+            return []
+    return results
+
+
 class _PathPopulation:
     """Importance-sampled paths for a group too wide for exact sparse evolution.
 
@@ -1016,8 +1085,10 @@ class _PathPopulation:
     magnitudes. Normalizing this finite sample is approximate.
     """
 
-    def __init__(self, n, state, remaining, tail):
+    def __init__(self, n, state, remaining, tail, *, program=(), budget=0):
         self.n = n
+        self.program, self.budget = program, budget
+        self.marginals = []
         self.words = _bits_for_words(state, n)
         width = max(abs(t).bit_length() for z in state.values() for t in z)
         amplitudes = np.array([complex(x / (1 << width), y / (1 << width))
@@ -1069,6 +1140,9 @@ class _PathPopulation:
         if self.population is None:
             initial = first if len(first) >= 256 else np.r_[first, rng.random(256 - len(first))]
             self.population = self._paths(rng, initial)
+            paths, _, transfer = self.population
+            self.marginals = _cone_marginals(self.program, paths, transfer, self.budget)
+            self.program = ()
         paths, coeff, transfer = self.population
         # Leave a small set of mixed outputs open when scoring a proposal.
         # The conditional vectors contain *all* their amplitudes. Resample
@@ -1077,6 +1151,8 @@ class _PathPopulation:
         p0 = np.abs(transfer[:, 0, :])**2
         balance = np.mean(paths, axis=0)
         spread = p0[:, 0] * p0[:, 1] * balance * (1 - balance)
+        for targets, _ in self.marginals:
+            spread[targets] = -1
         k = min(8, self.n)
         order = np.argsort(-spread, kind="stable")
         last, prefix = order[:k], order[k:]
@@ -1090,8 +1166,20 @@ class _PathPopulation:
         chosen = _draw_indices(cdf, rng.random(proposals))
         bits = (rng.random((proposals, len(prefix))) >=
                 p0[prefix, paths[chosen]]).astype(np.uint8)
+        if self.marginals:
+            location = {q: j for j, q in enumerate(prefix)}
+            correction = np.ones(proposals)
+            for targets, mass in self.marginals:
+                indices = _draw_indices(mass.cumsum(), rng.random(proposals))
+                bits[:, [location[q] for q in targets]] = (
+                    indices[:, None] >> np.arange(len(targets) - 1, -1, -1)) & 1
+                correction *= np.sqrt(mass[indices] * len(mass))
         conditional, scale, ratios = _condition_paths(
             paths, coeff, transfer[prefix], bits, codes, 1 << k)
+        if self.marginals:
+            # Both the proposal and the target changed by p(s)/2^-|s|.
+            # Their ratio is unchanged. Amplitudes get its positive square root.
+            scale *= correction
         cumulative = np.cumsum(ratios)
         total = cumulative[-1]
         if not np.isfinite(total) or total <= 0:
@@ -1674,7 +1762,8 @@ class _OracleGroup:
                     del merged, state
                     self.basis = _PackedRows(n, ops, plan, progress)
                 else:
-                    self.basis = _PathPopulation(n, state, prefix[idx+1:], tail)
+                    self.basis = _PathPopulation(n, state, prefix[idx+1:], tail,
+                                                 program=ops, budget=budget or 0)
                 return
             num *= a
             den *= b
