@@ -226,9 +226,17 @@ def _angles_negate(a: float, b: float) -> bool:
     return min(s, 2.0 * math.pi - s) < 1e-9
 
 
+def _is_ccx_block(op) -> bool:
+    # _phase_blocks verifies all 15 primitives. The 17-gate H CCX H is CCZ.
+    return op[0] == "_PHASE_BLOCK" and len(op[2]) == 15
+
+
 def _is_inverse_gate(prev, cur) -> bool:
     pname, pqs, pps = prev
     cname, cqs, cps = cur
+    if _is_ccx_block(prev) and _is_ccx_block(cur):
+        # The two controls are interchangeable, the target is fixed.
+        return pqs == cqs or pqs == (cqs[1], cqs[0], cqs[2])
     if tuple(pqs) != tuple(cqs):
         return False
     if pname == "_PHASE_BLOCK":
@@ -298,9 +306,10 @@ class _StreamingSimplifier:
         return st or []
 
     def _inverse(self, cur):
-        # An inverse may be hidden behind controlled operations. On every
-        # shared wire require the same basis all the way to the matched slot.
+        """Find a cancellable slot and any CZ left by Toffoli conjugation."""
         candidate = None
+        target = cur[1][-1] if _is_ccx_block(cur) else None
+        kickback = False
         # Start on the shortest stack so a fresh target of a common control
         # immediately rules out cancellation.
         for q in sorted(cur[1], key=lambda q: len(self.per_q.get(q, ()))):
@@ -308,6 +317,12 @@ class _StreamingSimplifier:
             for sid in reversed(self._clean(q)):
                 prev = self.slots.get(sid)
                 if prev is None:
+                    continue
+                if q == target and prev[0] == "Z":
+                    # CCX Z_t CCX = Z_t CZ_ab. Leave Z_t in place. Every
+                    # other crossed gate must commute on all shared wires,
+                    # so the control phases can be combined at the end.
+                    kickback = not kickback
                     continue
                 if _is_inverse_gate(prev, cur):
                     # Crossing a controlled gate must also preserve global
@@ -323,16 +338,19 @@ class _StreamingSimplifier:
                     return None
             else:
                 return None
-        return candidate
+        return (candidate, kickback) if candidate is not None else None
 
     def push(self, op) -> list:
         name, qs, ps = op
         cur = (name, tuple(qs), tuple(ps))
         qset = cur[1]
-        cand = self._inverse(cur)
-        if cand is not None:
+        match = self._inverse(cur)
+        if match is not None:
+            cand, kickback = match
             del self.alive[cand]
             del self.slots[cand]
+            if kickback:
+                return self.push(("CZ", qset[:2], ()))
         else:
             sid = self.next_slot
             self.next_slot += 1
