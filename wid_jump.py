@@ -9,12 +9,12 @@ Each independent group reads its own terminal digits of that inverse.
 A connected group can still require exponentially many bits.
 """
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from heapq import merge, nsmallest
-from itertools import islice
-from math import factorial, gcd, prod
+from itertools import combinations, islice
+from math import comb, factorial, gcd, prod
 
 import numpy as np
 
@@ -513,13 +513,13 @@ def _ranked_inverse(circuit, budget, source, clock_bits, progress):
 
 
 WID_LEADERS = 16
-# A fixed sparse workspace, independent of both qubit count and display limit.
-# On overflow draw through all transitions, without keeping just the largest ones.
+# Keep sparse coefficients until a bounded row table or path sampler is needed.
+# The display limit is used only after the final joint draw.
 _WORKING_TERMS = 4096
 
 
 def _select_leaders(candidates, limit):
-    """Rank by negative probability. Spread only a tie across the cutoff.
+    """Rank by negative magnitude. Spread only a tie across the cutoff.
 
     Keeping the smallest integers in a flat band fixes all high bits to zero.
     Break that tie by distance to the nearest already retained word.
@@ -672,6 +672,12 @@ class _FinalBasis:
             self.steps.append((zero, one, u))
 
     def draw(self, rng, first):
+        # Bound the temporary complex arrays when both axes are wide.
+        batch = max(1, (1 << 18) // len(self.initial))
+        if len(first) > batch:
+            chunks = (self.draw(rng, first[i:i+batch]) for i in range(0, len(first), batch))
+            bits, amps = zip(*chunks)
+            return np.concatenate(bits), np.concatenate(amps)
         bits = np.empty((len(first), len(self.steps)), np.uint8)
         values = np.broadcast_to(self.initial, (len(first), len(self.initial)))
         scale = np.ones(len(first))
@@ -710,6 +716,79 @@ def _path_transition(name, params, arity):
     return (mass / total[:, None]).cumsum(axis=1)[:, :-1], phase, np.log(total)
 
 
+# Coalesce more paths when they fit. This is shared across groups and does
+# not grow with the width of the circuit, shot count or number of winners.
+_ROW_BYTES = 64 << 20
+
+
+def _mix_rows(table, ops, n):
+    """Vectorized version of the sparse transition sum over binary columns."""
+    for name, qs, params in ops:
+        columns, a, b = _matrix(name, params, len(qs))
+        rows = []
+        for code in range(len(columns)):
+            key = [slice(None)] * table.ndim
+            for k, q in enumerate(reversed(qs)):
+                key[q - n] = (code >> k) & 1
+            rows.append(table[tuple(key)])
+        # Diagonal transitions need no second copy of the coefficients.
+        if all(len(col) == 1 and col[0][0] == i for i, col in enumerate(columns)):
+            for row, ((_, x, y),) in zip(rows, columns):
+                z = complex(x*a/b, y*a/b)
+                if z != 1:
+                    row *= z
+            continue
+        merged = [None] * len(columns)
+        for src, col in enumerate(columns):
+            for dst, x, y in col:
+                term = rows[src] * complex(x*a/b, y*a/b)
+                if merged[dst] is None:
+                    merged[dst] = term
+                else:
+                    merged[dst] += term
+        for dest, value in zip(rows, merged):
+            dest[...] = value
+
+
+class _CoherentRows:
+    """Keep a bounded group's intermediate coefficients until readout.
+
+    Sum over the last six wires to sample a row. Their final local gates
+    preserve that sum, so apply those gates only to rows actually sampled.
+    A dense group can need all its intermediate coefficients. Plan the
+    cache before allocating it and never form a joint table across groups.
+    """
+
+    def __init__(self, n, state, num, den, remaining, tail):
+        self.n = n
+        self.low = min(6, n)
+        self.rows = np.zeros((1 << (n - self.low), 1 << self.low), complex)
+        self.rows.ravel()[list(state)] = [complex(x*num/den, y*num/den) for x, y in state.values()]
+        self.deferred = []
+        early = list(remaining)
+        for op in tail:
+            (self.deferred if op[1][0] >= n - self.low else early).append(op)
+        _mix_rows(self.rows.reshape((1,) + (2,)*n), early, n)
+        r, i = self.rows.real, self.rows.imag
+        self.cdf = np.cumsum(np.einsum('ij,ij->i', r, r) + np.einsum('ij,ij->i', i, i))
+
+    def draw(self, rng, first):
+        thresholds = np.minimum(first * self.cdf[-1], np.nextafter(self.cdf[-1], 0.))
+        rows = np.searchsorted(self.cdf, thresholds, side="right")
+        which, index = np.unique(rows, return_inverse=True)
+        active = self.rows[which]
+        _mix_rows(active.reshape((-1,) + (2,)*self.low), self.deferred, self.n)
+        local = np.cumsum(np.abs(active)**2, axis=1)[index]
+        start = np.where(rows, self.cdf[rows - 1], 0.)
+        residual = np.minimum((thresholds - start) / (self.cdf[rows] - start),
+                              np.nextafter(1., 0.))
+        local /= local[:, -1:]
+        columns = (local <= residual[:, None]).sum(axis=1)
+        words = (rows << self.low) | columns
+        bits = (words[:, None] >> np.arange(self.n - 1, -1, -1)) & 1
+        return bits.astype(np.uint8), active[index, columns]
+
+
 class _PathPopulation:
     """Importance-sampled paths for a group too wide for exact sparse evolution.
 
@@ -730,6 +809,7 @@ class _PathPopulation:
                                where=absolute > 0)
         self.ops = [(qs, *_path_transition(g, params, len(qs))) for g, qs, params in remaining]
         self.tail = _local_basis(n, tail)
+        self.population = None
 
     def _paths(self, rng, first):
         count = len(first)
@@ -752,34 +832,81 @@ class _PathPopulation:
             phase *= phases[code, dst]
             for shift, q in enumerate(reversed(qs)):
                 bits[q] = (dst >> shift) & 1
-        packed = np.packbits(bits.T, axis=1)
+        paths, phase, transfer = _overlap_basis(bits.T, phase, self.tail, rng)
+        packed = np.packbits(paths, axis=1)
         unique, inv = np.unique(packed, axis=0, return_inverse=True)
         coeff = np.zeros(len(unique), complex)
         np.add.at(coeff, inv.reshape(-1), phase * np.exp(logs - logs.max()))
         norm = np.linalg.norm(coeff)
         if not norm:
             raise FloatingPointError("The sampled Wid paths canceled. Increase the number of draws.")
-        return np.unpackbits(unique, axis=1, count=self.n), coeff / norm
+        return np.unpackbits(unique, axis=1, count=self.n), coeff / norm, transfer
 
     def draw(self, rng, first):
-        paths, coeff = self._paths(rng, first)
+        # Use one coherent estimate across output batches. A final short
+        # batch must not change a word's amplitude or produce a spurious peak.
+        if self.population is None:
+            initial = first if len(first) >= 256 else np.r_[first, rng.random(256 - len(first))]
+            self.population = self._paths(rng, initial)
+        paths, coeff, transfer = self.population
         # The mixture proposes outputs across the entire local product basis.
         # Correct for interference using all sampled paths for each proposal.
         weights = np.abs(coeff)**2
         cdf = weights.cumsum()
-        chosen = np.searchsorted(cdf, rng.random(len(first)) * cdf[-1], side="right")
-        p0 = np.abs(self.tail[:, 0, :])**2
-        bits = (rng.random((len(first), self.n)) >=
+        proposals = max(256, len(first))
+        chosen = np.searchsorted(cdf, rng.random(proposals) * cdf[-1], side="right")
+        p0 = np.abs(transfer[:, 0, :])**2
+        bits = (rng.random((proposals, self.n)) >=
                 p0[np.arange(self.n), paths[chosen]]).astype(np.uint8)
-        amplitudes, ratios = _score_paths(paths, coeff, self.tail, bits)
-        total = ratios.sum()
+        amplitudes, ratios = _score_paths(paths, coeff, transfer, bits)
+        cumulative = np.cumsum(ratios)
+        total = cumulative[-1]
         if not np.isfinite(total) or total <= 0:
             raise FloatingPointError("The sampled Wid outputs have zero mass. Increase the number of draws.")
         # Systematic resampling retains every row when the weights are equal.
         positions = (rng.random() + np.arange(len(first))) * (total / len(first))
-        keep = np.searchsorted(np.cumsum(ratios), positions, side="right")
+        keep = np.searchsorted(cumulative, np.minimum(positions, np.nextafter(total, 0.)),
+                               side="right")
         rng.shuffle(keep)
         return bits[keep], amplitudes[keep]
+
+
+def _overlap_basis(paths, coeff, tail, rng):
+    """Choose a common terminal basis when distinct paths barely overlap.
+
+    Insert H H = I on varying wires whose current transfer is nearly a
+    permutation. A sampled Fourier coefficient carries its transition phase.
+    The inverse H stays in the coherent sum, so each proposal can be scored
+    by many paths. Do not rotate bits shared by all the paths.
+    """
+    if len(paths) < 2:
+        return paths, coeff, tail
+    p = np.abs(tail[:, 0, 0])**2
+    varying = np.any(paths != paths[:1], axis=0)
+    imbalance = (2*p - 1)**2
+    # Per wire, 2 * (p² + (1-p)²) measures concentration relative to a
+    # balanced transition. Use its log product to estimate loss of overlap.
+    pressure = np.log1p(imbalance) * varying
+    if pressure.sum() <= np.log(len(paths)):
+        return paths, coeff, tail
+    order = np.argsort(-pressure, kind="stable")
+    remaining = pressure.sum() - np.cumsum(pressure[order])
+    target = .5 * np.log(len(paths))
+    cols = order[:1 + np.argmax(remaining <= target)]
+    basis = np.array([[1., 1.], [1., -1.]]) / np.sqrt(2)
+    transition = basis @ tail[cols]
+    # Every column of a 2x2 unitary has the same L1 norm.
+    absolute = np.abs(transition)
+    p0 = absolute[:, 0] / absolute.sum(axis=1)
+    prev = paths[:, cols]
+    bits = (rng.random(prev.shape) >= p0[np.arange(len(cols)), prev]).astype(np.uint8)
+    entry = transition[np.arange(len(cols)), bits, prev]
+    phase = np.prod(entry / np.abs(entry), axis=1)
+    paths = paths.copy()
+    paths[:, cols] = bits
+    tail = tail.copy()
+    tail[cols] = basis
+    return paths, coeff * phase, tail
 
 
 def _score_paths(paths, coeff, matrices, outputs):
@@ -822,6 +949,88 @@ def _score_paths(paths, coeff, matrices, outputs):
     return amps, ratios
 
 
+def _fold_phase_echo(ops, n):
+    """Resolve separable phases between two full Hadamard layers.
+
+    Read affine wire values backwards as parities of the output bits. The
+    phase polynomial is modulo eight, so the XOR expansion stops at degree
+    three. Only replace the circuit if every cross term cancels.
+    """
+    if not n or len(ops) < 2*n:
+        return ops
+    for layer in (ops[:n], ops[-n:]):
+        if any(g != "H" for g, _, _ in layer) or len({qs[0] for _, qs, _ in layer}) != n:
+            return ops
+    masks = [1 << i for i in range(n)]
+    constant = 1 << n
+    angles = {"T": 1, "TDG": -1, "S": 2, "SDG": -2, "Z": 4}
+    angles_by_mask = Counter()
+
+    def add(mask, k):
+        if mask & constant:
+            angles_by_mask[0] += k
+            k = -k
+            mask ^= constant
+        if mask:
+            angles_by_mask[mask] += k
+
+    for name, qs, _ in reversed(ops[n:-n]):
+        a, b = qs[0], qs[-1]
+        if name in angles:
+            add(masks[a], angles[name])
+        elif name == "X":
+            masks[a] ^= constant
+        elif name == "CX":
+            masks[b] ^= masks[a]
+        elif name == "SWAP":
+            masks[a], masks[b] = masks[b], masks[a]
+        elif name == "CZ":
+            # 4xy = 2(x + y - (x XOR y)).
+            add(masks[a], 2)
+            add(masks[b], 2)
+            add(masks[a] ^ masks[b], -2)
+        else:
+            return ops
+
+    polynomial = Counter()
+    for mask, angle in angles_by_mask.items():
+        if not mask or angle % 8 == 0:
+            continue
+        bits = tuple(_positions(mask))
+        for degree, multiplier in ((1, 1), (2, -2), (3, 4)):
+            value = (angle * multiplier) % 8
+            if value:
+                # Abandon the rewrite if expansion would dwarf the circuit.
+                if comb(len(bits), degree) > max(len(ops), _WORKING_TERMS):
+                    return ops
+                for term in combinations(bits, degree):
+                    polynomial[term] += value
+    if any(k % 8 for term, k in polynomial.items() if len(term) > 1):
+        return ops
+
+    reduced = []
+
+    def phase(q, k):
+        for mask, gate in ((4, "Z"), (2, "S"), (1, "T")):
+            if k & mask:
+                reduced.append((gate, (q,), ()))
+
+    # Apply the global phase to a known |1> before preparing any outputs.
+    if angles_by_mask[0] % 8:
+        reduced.append(("X", (0,), ()))
+        phase(0, angles_by_mask[0])
+        reduced.append(("X", (0,), ()))
+    for q in range(n):
+        k = polynomial[q,] % 8
+        if k == 4:
+            reduced.append(("X", (q,), ()))
+        elif k:
+            reduced.append(("H", (q,), ()))
+            phase(q, k)
+            reduced.append(("H", (q,), ()))
+    return reduced
+
+
 def _reduce_operations(ops):
     """Remove inverse pairs before sampling any intermediate circuit paths."""
     from .gates import extract_gate_ops_ccx, simplify_gate_ops
@@ -860,13 +1069,13 @@ def _reduce_operations(ops):
 class _OracleGroup:
     """A group sampler. Leading outputs are chosen only after the joint draw."""
 
-    def __init__(self, ops):
+    def __init__(self, ops, row_bytes):
         state = {0: (1, 0)}
         self.projected = False
         num = den = 1
         n = 1 + max((q for _, qs, _ in ops for q in qs), default=-1)
         self.basis = None
-        ops = _reduce_operations(ops)
+        ops = _reduce_operations(_fold_phase_echo(ops, n))
         prefix, tail = _final_rotations(ops, n)
         for idx, (name, qs, params) in enumerate((*prefix, *tail)):
             if idx == len(prefix):
@@ -894,6 +1103,13 @@ class _OracleGroup:
                     u, v = merged.get(dest, (0, 0))
                     merged[dest] = u + r*x - i*y, v + r*y + i*x
             state = {word: z for word, z in merged.items() if z != (0, 0)}
+            # Once a group becomes dense, coalesce in rows when the
+            # *entire* table fits. Do not allocate based on a wide register.
+            if (idx < len(prefix) and (row_bytes // 16) >> n and
+                    (len(state) > _WORKING_TERMS or
+                     (len(state) >= 512 and len(state).bit_length() > n))):
+                self.basis = _CoherentRows(n, state, num*a, den*b, prefix[idx+1:], tail)
+                return
             if len(state) > _WORKING_TERMS:
                 self.projected = True
                 self.basis = _PathPopulation(n, state, prefix[idx+1:], tail)
@@ -920,10 +1136,13 @@ def leader_factors(circuit):
     """Use the same CZ cancellation and wire groups for both readout modes."""
     groups = _groups(circuit, None, None, ranked=True)
     leaders = {}
+    row_bytes = _ROW_BYTES
     factors = []
     for wires, ops in groups:
         key = tuple(ops)
         if key not in leaders:
-            leaders[key] = _OracleGroup(ops)
+            group = leaders[key] = _OracleGroup(ops, row_bytes)
+            if isinstance(group.basis, _CoherentRows):
+                row_bytes -= group.basis.rows.nbytes
         factors.append((wires, leaders[key]))
     return factors
