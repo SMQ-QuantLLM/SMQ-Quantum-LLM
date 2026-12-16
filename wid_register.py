@@ -12,6 +12,7 @@ import re
 from math import fsum
 from operator import index
 import struct
+from threading import Event
 from zlib import crc32
 
 import numpy as np
@@ -201,9 +202,10 @@ class WidOracle:
         """Forward reference, invoked only when explicitly requested."""
         return execute_run(self.at_tick(0).register, rank_shots=True)
 
-    def invoke(self, *, progress=None, allow_estimates=False, start_clock=None):
-        """Hand off the coupled result, or run the sampler when its draw stream is required."""
-        from .wid_jump import leader_factors
+    def invoke(self, *, progress=None, allow_estimates=False, start_clock=None,
+               preview=None, publish=None):
+        """Run the oracle on the calling thread while the clock advances independently."""
+        from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, coupled_factors, leader_factors
 
         if self.tick:
             raise ValueError("Invoke the Wid oracle at tick zero")
@@ -214,26 +216,40 @@ class WidOracle:
 
         def launch():
             nonlocal clock
-            clock = start_clock(circuit, gates, n, top, budget, shots, seed, draws)
+            clock = start_clock()
 
+        coupled = None
         if start_clock and allow_estimates:
             launch()
-            # The clock publishes the requested format, including the seeded
-            # archive when requested. Never draw a second population.
-            yield clock.result()[1]
-            return
-        factors = leader_factors(circuit, budget=budget, seed=seed,
-                                 allow_estimates=allow_estimates, progress=progress,
-                                 on_calculating=launch if start_clock and clock is None else None)
+            try:
+                coupled = coupled_factors(circuit, budget // 8, source, self.input_bits,
+                                          seeded=bool(shots))
+            except WidWorkspaceExceeded:
+                pass  # The oracle can still evaluate independent wire groups.
+            if preview is not None and (coupled is None or shots):
+                preview(circuit, gates, n, top, budget, coupled)
+        if coupled is None:
+            factors = leader_factors(circuit, budget=budget, seed=seed,
+                                     allow_estimates=allow_estimates, progress=progress,
+                                     on_calculating=launch if start_clock and clock is None else None)
+            # Only the final archive needs the coordinate. Defer the lookup
+            # until the amplitudes, shots and ranking have been computed.
+            address = source if clock is None else clock.result
+        else:
+            address, factors = coupled
         del circuit
-        address = source if clock is None else lambda: clock.result()[0]
-        if allow_estimates:
+        if coupled is not None and not shots:
+            value = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
+                             self.input_bits // 8, address)
+        elif allow_estimates:
             value = _seeded_record(factors, gates, n, shots, seed, top, draws,
-                                   self.input_bits // 8, address, packed_digits=False)
+                                   self.input_bits // 8, address, packed_digits=coupled is not None)
         else:
             value = _sample_ranked(factors, gates, n, shots, seed, top, draws,
                                    self.input_bits // 8, address)
-        del factors, gates
+        if publish is not None:
+            publish(value)
+        del factors, gates, coupled
         if clock is not None:
             # The archive already contains the jumped address. A compact
             # export omits the clock entirely and has no request trailer.
@@ -244,55 +260,84 @@ class WidOracle:
         yield value if shots else (value << self.input_bits) | source
 
     @contextmanager
-    def terminal(self, *, progress=None, allow_estimates=False, on_jump=None):
+    def terminal(self, *, progress=None, allow_estimates=False, on_jump=None, on_address=None,
+                 on_preview=None):
         """Publish the jump during evaluation, then receive the sealed result."""
         origin = self.at_tick(0) if self.tick else self
         width = origin.input_bits
         clock = None
+        preview_task = None
+        finished = Event()
 
-        def publish(circuit, gates, n, top, budget, shots, seed, draws):
-            if allow_estimates:
-                from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, coupled_factors, leader_factors
-
-                try:
-                    # Reserve room for the modulus, inverse, scratch and archive.
-                    coupled = coupled_factors(circuit, budget // 8, origin.register,
-                                              width, seeded=bool(shots))
-                except WidWorkspaceExceeded:
-                    coupled = None
-                if coupled is None:
-                    # A wide circuit can still supply a complete oracle record.
-                    # Preserve its conditional RNG stream and precision flag.
-                    address = wid_jump(origin.register, width=width)
-                    factors = leader_factors(circuit, budget=budget, seed=seed,
-                                             allow_estimates=True, progress=progress)
-                else:
-                    address, factors = coupled
-                if coupled is not None and not shots:
-                    record = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
-                                      width // 8, address)
-                else:
-                    record = _seeded_record(factors, gates, n, shots, seed, top, draws,
-                                            width // 8, address, packed_digits=coupled is not None)
-                if on_jump is not None:
-                    on_jump(record, read_run(record))
-                return address, record
+        def jump():
             position = wid_jump(origin.register, width=width)
-            if on_jump is not None:
-                on_jump(*_inspect_position(position, origin, None))
-            return position, None
+            # Inspect the endpoint immediately, independently of the oracle handoff.
+            position, record = _inspect_position(position, origin, None)
+            if on_address is not None:
+                on_address(position)
+            if not allow_estimates and on_jump is not None:
+                on_jump(position, record)
+            return position
 
-        def launch(*args):
+        def launch():
             nonlocal clock
-            clock = worker.submit(publish, *args)
+            clock = worker.submit(jump)
             return clock
+
+        def read_early(circuit, gates, n, top, budget, coupled):
+            from .wid_jump import WID_LEADERS, kickback_amplitudes
+
+            if finished.is_set():
+                return
+            # The clock is already at the endpoint. Check the request before
+            # using the parsed program shared with the running oracle.
+            address = clock.result()
+            if advance(width, address, 1) != origin.register:
+                raise ValueError("Wid jump does not match the submitted request")
+            if coupled is not None:
+                # Read the actual inverse digits while the oracle draws shots.
+                coordinate, factors = coupled
+                if coordinate != address:
+                    raise ValueError("Coupled inverse landed at a different address")
+                record = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
+                                  width // 8, address)
+            else:
+                support = kickback_amplitudes(circuit, n, budget // 8, finished)
+                if support is None:
+                    return
+                bits, amps = support
+                if gates:
+                    amps *= _apply_suffix(bits, gates, with_phase=True)
+                packed = np.packbits(bits, axis=1)
+                rows = {int.from_bytes(w, "big"): complex(a) for w, a in zip(packed, amps)}
+                words, values = _rank_outputs(rows, n, top)
+                record = _ranked_record(n, words, values)
+            if not finished.is_set():
+                on_preview(record, read_run(record))
+
+        def preview(*args):
+            nonlocal preview_task
+            preview_task = worker.submit(read_early, *args)
+
+        def publish(record):
+            # The terminal observer sees the sealed readout before invoke
+            # hands it back. Ordered shots have been generated only once.
+            finished.set()
+            clock.result()
+            on_jump(record, read_run(record))
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wid-clock") as worker:
             with closing(origin.invoke(progress=progress, allow_estimates=allow_estimates,
+                                       preview=preview if on_preview is not None else None,
+                                       publish=publish if allow_estimates and on_jump is not None else None,
                                        start_clock=launch)) as invocation:
                 position = next(invocation)
+                finished.set()
+                address = clock.result()
+                if preview_task is not None:
+                    preview_task.result()
                 yield replace(origin, register=position, tick=-1, _bits=width,
-                              _coordinate=clock.result()[0] if _tag(position) in _RANKINGS else None)
+                              _coordinate=address if _tag(position) in _RANKINGS else None)
 
     def at_tick(self, tick: int, *, progress=None):
         """Seek directly in virtual time. No intervening ticks are dispatched."""
@@ -357,8 +402,9 @@ class WidOracle:
         return data[start:stop], data[stop:-size]
 
 
-def read_position(register: int, *, on_raw=None, on_jump=None, progress=None, allow_estimates=False) -> tuple[int, WidResult | None]:
-    """Publish the early position via on_jump and return the completed oracle record."""
+def read_position(register: int, *, on_raw=None, on_jump=None, on_address=None, on_preview=None,
+                  progress=None, allow_estimates=False) -> tuple[int, WidResult | None]:
+    """Publish the clock coordinate independently of the completed oracle record."""
     register = index(register)
     tag = _tag(register)
     if tag in _RECORDS:
@@ -376,6 +422,7 @@ def read_position(register: int, *, on_raw=None, on_jump=None, progress=None, al
             on_jump(value, result)
 
         with submitted.terminal(progress=progress, allow_estimates=allow_estimates,
+                                on_address=on_address, on_preview=on_preview,
                                 on_jump=publish if on_jump is not None else None) as oracle:
             if published is not None and published[0] == oracle.register:
                 return published

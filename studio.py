@@ -1163,7 +1163,7 @@ class Studio(W.QMainWindow, _StudioJobs):
                 return
         shots, top, temp, seed = values
         self.running_revision = self._snapshot()
-        self._busy("running", "Computing Wid Step…" if order == "wid" else "Preparing circuit…")
+        self._busy("running", "Reading Wid register…" if order == "wid" else "Preparing circuit…")
         self._start_execution(
             text,
             self.sim,
@@ -1203,7 +1203,7 @@ class Studio(W.QMainWindow, _StudioJobs):
 
     def _poll(self):
         while not self.q.empty():
-            kind, value = self.q.get_nowait()
+            kind, value = self._next_message()
             if kind == "preview":
                 self._preview_ready(*value)
             elif kind == "loaded":

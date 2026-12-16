@@ -264,6 +264,18 @@ class _StudioJobs:
     def _wid_hex(self):
         return f"0x{self._wid_value:0{self._wid_width // 4}x}"
 
+    def _post_wid(self, run, kind, value):
+        self.q.put(("wid_update", (run, kind, value)))
+
+    def _next_message(self):
+        kind, value = self.q.get_nowait()
+        if kind == "wid_update":
+            run, kind, value = value
+            # A new run may have started after the jump exposed its address.
+            if run is not getattr(self, "_stop_amplitudes", None):
+                return None, None
+        return kind, value
+
     def _raw_wid(self, value, oracle):
         width = oracle.input_bits if oracle else (value.bit_length() + 7) & ~7
         preview = hex(value) if width <= 96 else f"0x{value >> (width - 32):08x}…{value & 0xffffffff:08x}"
@@ -275,7 +287,7 @@ class _StudioJobs:
 
     def _read_wid(self, text, shots, seed, top, *, top_only=False, allow_estimates=False, stop=None):
         """Jump a submitted request or reopen the stored readout."""
-        from .wid_register import encode_run
+        from .wid_register import encode_run, read_position
 
         started = time.perf_counter()
         if text.lstrip().startswith(("0x", "0X")):
@@ -300,11 +312,11 @@ class _StudioJobs:
                 note = Message("Wid Step · Full interference · Gate {:,} of {:,}", index + 1, size)
             else:
                 note = Message("Wid Step · Full interference · Stage {:,} of {:,}", step + 1, steps)
-            self.q.put(("exact_progress", note))
+            self._post_wid(stop, "exact_progress", note)
 
         published = None
 
-        def publish(position, early):
+        def publish(position, early=None):
             nonlocal published
             if stop is not None and stop.is_set():
                 raise InterruptedError
@@ -316,14 +328,34 @@ class _StudioJobs:
                 width = (source.bit_length() + 7) // 8
                 raw = f"0x{position:0{2*width}x}"
                 preview = raw if len(raw) <= 20 else raw[:10] + "…" + raw[-8:]
-                caption = Message("Copy jump · {} · No record", preview)
-            self.q.put(("wid_jump", (raw, caption)))
+                caption = (Message("Copy jump address · {}", preview) if allow_estimates
+                           else Message("Copy jump · {} · No record", preview))
+            self._post_wid(stop, "wid_jump", (raw, caption))
             if early is not None:
-                self.q.put(("result", self._wid_result(position, early, started)))
+                self._post_wid(stop, "result", self._wid_result(position, early, started))
                 published = position
 
+        def read_jump(position):
+            def show_request(value, oracle):
+                # Decode the request at the jumped address without rerunning it.
+                summary = Message("Jump read · {:,} qubits · {:,} bits", oracle.qubits,
+                                  oracle.input_bits)
+                if allow_estimates:
+                    note = "No shots or amplitudes stored yet. The oracle is running in the background."
+                    self._post_wid(stop, "wid_position", (value, oracle.input_bits, summary, note))
+                else:
+                    self._post_wid(stop, "status", summary)
+
+            publish(*read_position(position, on_raw=show_request))
+
+        def preview(position, ranking):
+            result = self._wid_result(position, ranking, started)
+            result["sampling_note"] = "Wid Step · Early amplitudes · Oracle running"
+            self._post_wid(stop, "result", result)
+
         value, result = LLMQuantumSimulator.wid_step(
-            source, on_raw=self._raw_wid, on_jump=publish,
+            source, on_raw=self._raw_wid, on_jump=publish if allow_estimates else None,
+            on_address=read_jump, on_preview=preview if allow_estimates else None,
             allow_estimates=allow_estimates, progress=progress)
         if value == published:
             return
@@ -331,7 +363,7 @@ class _StudioJobs:
             raise InterruptedError
         if result is None:
             return
-        self.q.put(("result", self._wid_result(value, result, started)))
+        self._post_wid(stop, "result", self._wid_result(value, result, started))
 
     @staticmethod
     def _wid_result(value, result, started):
@@ -384,6 +416,7 @@ class _StudioJobs:
         }
 
     def _start_load(self, path, device):
+        self._stop_amplitudes = None
         def work() -> None:
             try:
                 try:
@@ -399,6 +432,7 @@ class _StudioJobs:
         threading.Thread(target=work, daemon=True).start()
 
     def _start_training(self, sim):
+        self._stop_amplitudes = None
         def work() -> None:
             try:
                 device = sim.device
@@ -493,7 +527,11 @@ class _StudioJobs:
                         self._read_wid(qasm, shots, seed, top, top_only=wid_top_only,
                                        allow_estimates=wid_estimates, stop=stop)
                     except InterruptedError:
-                        self.q.put(("exact_stopped", None))
+                        self._post_wid(stop, "exact_stopped", None)
+                    except Exception as e:
+                        msg = (Message("Wid Step failed. {}", e)
+                               if isinstance(e, (ValueError, FloatingPointError)) else traceback.format_exc())
+                        self._post_wid(stop, "error", msg)
                     return
                 t0 = time.perf_counter()
                 self.q.put(("status", "Parsing OpenQASM 2.0 ..."))
@@ -893,9 +931,6 @@ class _StudioJobs:
                 })
                 self.q.put(("result", res))
             except Exception as e:
-                if triple_moments == "wid" and isinstance(e, (ValueError, FloatingPointError)):
-                    self.q.put(("error", Message("Wid Step failed. {}", e)))
-                    return
                 if sampling and isinstance(e, ValueError) and triple_moments is not None:
                     self.q.put(("error", Message("Triple sampling failed. {}", e)))
                     return
@@ -1724,7 +1759,7 @@ class SMQLLMGuiApp(_StudioJobs):
         self._prog_last_done = 0
         self._prog_ewma_rate = 0.0
         self.ui.bind(self.var_eta.set, "" if order == "wid" else "Parsing QASM & preparing gate stream ...  |  ETA: calculating...")
-        self._set_busy(True, "Computing Wid Step…" if order == "wid"
+        self._set_busy(True, "Reading Wid register…" if order == "wid"
                        else "Preparing circuit…" if order == "exact"
                        else "Evolving quantum circuit via O(log G) neural scan ...")
 
@@ -1737,7 +1772,7 @@ class SMQLLMGuiApp(_StudioJobs):
     def _poll(self) -> None:
         try:
             while True:
-                kind, payload = self.q.get_nowait()
+                kind, payload = self._next_message()
                 if kind == "loaded":
                     sim, ck, nparams = payload
                     self.sim, self.ck = sim, ck

@@ -70,10 +70,12 @@ ZH_CN = {
     "Top states only": "仅显示概率最高的态",
     "Allow estimates": "允许估算",
     "Copy jump": "复制跳转值",
+    "Copy jump address · {}": "复制跳转地址 · {}",
     "Copy jump · {} · No record": "复制跳转值 · {} · 无记录",
     "Copy Wid amplitudes · {:,} states": "复制 Wid 振幅 · {:,} 个基态",
     "Copy Wid archive · {:,} shots": "复制 Wid 存档 · {:,} 次采样",
     "Wid Step · Amplitudes and ordered shots": "Wid 步进 · 振幅及按顺序保存的采样结果",
+    "Wid Step · Early amplitudes · Oracle running": "Wid 步进 · 提前读取的振幅 · 预言机运行中",
     "Wid Step · Top states only": "Wid 步进 · 仅显示概率最高的态",
     "Wid Step · Full interference · Gate {:,} of {:,}":
         "Wid 步进 · 完整干涉求和 · 第 {:,} 个门，共 {:,} 个门",
@@ -88,7 +90,9 @@ ZH_CN = {
     "Copy register": "复制寄存器",
     "Copied Wid register as hexadecimal": "已将 Wid 寄存器复制为十六进制数",
     "Reading Wid register…": "正在读取 Wid 寄存器…",
-    "Computing Wid Step…": "正在计算 Wid 步进…",
+    "Jump read · {:,} qubits · {:,} bits": "已读取跳转地址 · {:,} 量子比特 · {:,} 位",
+    "No shots or amplitudes stored yet. The oracle is running in the background.":
+        "尚未存储测量结果或振幅。预言机正在后台运行。",
     "Wid Step · Approximate · Samples ranked by estimated probability":
         "Wid 步进 · 近似结果 · 样本按估算概率排序",
     "Wid Step · Approximate · Shots conditioned on the estimated upper half":

@@ -573,20 +573,23 @@ class LLMQuantumSimulator:
         )
 
     @staticmethod
-    def wid_step(register: int, *, on_raw=None, on_jump=None, progress=None, allow_estimates=False):
-        """Publish on_jump(position, result_or_none) from the clock thread during a new run.
+    def wid_step(register: int, *, on_raw=None, on_jump=None, on_address=None, on_preview=None,
+                 progress=None, allow_estimates=False):
+        """Publish on_address(position) from the clock thread while the oracle runs.
 
-        With allow_estimates, the jump publishes a replayable integer including
+        With allow_estimates, on_preview(value, ranking) can publish an independently
+        readable amplitude ranking while the oracle works. The ranking may include
+        states absent from the seeded shots. on_jump(value, result) publishes a replayable integer including
         seeded, ordered shots for archive requests. Wide circuits can use bounded
         sampling and mark approximations in result.projected. When result.probable_half
         is true, the shots are conditioned on the estimated upper half of basis
         probabilities. Amplitudes retain their original scale. With estimates
-        disabled the callback receives the clock address and None.
+        disabled on_jump receives the clock address and None.
         The return value is the completed record. Replay never invokes the clock.
         """
         from .wid_register import read_position
-        return read_position(register, on_raw=on_raw, on_jump=on_jump, progress=progress,
-                             allow_estimates=allow_estimates)
+        return read_position(register, on_raw=on_raw, on_jump=on_jump, on_address=on_address,
+                             on_preview=on_preview, progress=progress, allow_estimates=allow_estimates)
 
     @staticmethod
     def execute_wid(register: int, *, workspace_mib=None, progress_cb=None, sample_progress_cb=None,

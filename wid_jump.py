@@ -1595,6 +1595,76 @@ def _oracle_program(ops, n):
     return _reduce_operations(_fold_phase_echo(ops, n))
 
 
+def kickback_amplitudes(circuit, n, budget, finished):
+    """Read amplitudes independently when reversible work wires uncompute.
+
+    On a target prepared by X,H, a controlled X changes only the sign.
+    The other work bits can be tracked as Boolean functions of the data
+    until the next basis change. Require a clean reset at every boundary.
+    """
+    invocations = circuit.instructions._invocations
+    if not invocations or invocations[-1].name != "h" or not any(op.name == "ccx" for op in invocations):
+        return None
+    ops = []
+    data = set()
+    for name, qs, _, _ in _gates(circuit):
+        if name in ("H", "X"):
+            data.add(qs[0])
+        elif name not in ("CX", "CCX"):
+            return None
+        ops.append((name, qs))
+    if not ops or ops[-1][0] != "H":
+        return None
+    phase = ops[-1][1][0]
+    touches = [i for i, (_, qs) in enumerate(ops) if phase in qs]
+    if (len(touches) < 4 or ops[touches[0]] != ("X", (phase,))
+            or ops[touches[1]] != ("H", (phase,))):
+        return None
+    data.remove(phase)
+    work = sorted(set(range(n)) - data - {phase})
+    # Include the real amplitudes, Boolean functions, output and scratch.
+    if not work or (budget >> len(data)) < 4*n + 512:
+        return None
+    wires = sorted(data)
+    size = 1 << len(wires)
+    bits = np.zeros((n, size), dtype=bool)
+    bits[wires] = _bits_for_words(range(size), len(wires)).T
+    amps = np.zeros(size, dtype=float)
+    amps[0] = 1.
+    dirty = False
+    for i, (name, qs) in enumerate(ops[:-1]):
+        if finished.is_set():
+            return None
+        if i == touches[0] or i == touches[1]:
+            continue
+        target = qs[-1]
+        if name in ("CX", "CCX"):
+            if target in data or phase in qs[:-1] or len(set(qs)) != len(qs):
+                return None
+            mask = bits[qs[0]] if name == "CX" else bits[qs[0]] & bits[qs[1]]
+            if target == phase:
+                amps[mask] *= -1
+            else:
+                bits[target] ^= mask
+                dirty = True
+            continue
+        if target == phase or (dirty and bits[work].any()):
+            return None
+        dirty = False
+        view = amps.reshape(-1, 2, size >> (wires.index(target) + 1))
+        a, b = view[:, 0], view[:, 1]
+        if name == "X":
+            a[:], b[:] = b, a.copy()
+        else:
+            a[:], b[:] = (a+b)*np.sqrt(.5), (a-b)*np.sqrt(.5)
+    if bits[work].any():
+        return None
+    # H|-> = |1>. The removed reversible suffix still acts on this bit.
+    bits[phase] = True
+    live = amps != 0
+    return bits[:, live].T.astype(np.uint8), amps[live].astype(complex)
+
+
 def _seeded_program(ops, n):
     """Certify one uniform per group and shot before using the packed digits.
 
