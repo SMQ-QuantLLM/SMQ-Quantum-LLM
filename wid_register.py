@@ -248,7 +248,7 @@ class WidOracle:
         return self.at_tick(-1).register
 
     def first_fields(self, position: int):
-        """Read the first row and first complex slot without unpacking the array."""
+        """Read the leading ranked word and its complex slot from a Wid Step record."""
         rows, amplitudes = self.raw_fields(position)
         stride = (self.qubits + 7) // 8
         word = int.from_bytes(rows[:stride], "big") >> (stride * 8 - self.qubits)
@@ -257,13 +257,13 @@ class WidOracle:
     def raw_fields(self, position: int, *, slots=None):
         """Inspect actual stored fields, without padding absent slots with zeros."""
         if _tag(position) in _ARCHIVES:
-            size, n, count, _, amplitudes, rows, clock = _archive_fields(position)
+            size, n, count, ranked, amplitudes, rows, clock = _archive_fields(position)
             if (size * 8 != self.input_bits or n != self.qubits or count > self.slots
                     or (slots is not None and count != slots)
                     or len(rows) != self.shots * ((n + 7) // 8)
                     or clock != advance(self.input_bits, self.address, -1 - self.tick)):
                 raise ValueError("Wid readout does not match the submitted integer")
-            return rows, amplitudes
+            return ranked, amplitudes
         if _tag(position) in _RANKINGS:
             n, count, rows, amplitudes = _ranked_fields(position)
             if n != self.qubits or count > self.slots or (slots is not None and count != slots):
@@ -317,6 +317,7 @@ def _inspect_position(endpoint, oracle, on_raw):
 
 # Exponents of exp(i*pi/4). A diagonal phase affects amplitudes only.
 _PHASES = {"z": 4, "cz": 4, "s": 2, "sdg": -2, "t": 1, "tdg": -1}
+_ANGLE_PHASES = {"p", "phase", "u1", "cp", "cphase", "cu1", "rz", "crz", "rzz"}
 _PERMUTATIONS = {"x", "cx", "ccx", "swap", "cswap"}
 
 
@@ -336,10 +337,13 @@ def _take_suffix(circuit):
     for op in reversed(ops):
         if op.name in instructions._registry:
             break  # A user macro can shadow a built-in gate name.
-        if op.name not in _PERMUTATIONS and op.name not in _PHASES and not _is_identity(op):
+        if (op.name not in _PERMUTATIONS and op.name not in _PHASES
+                and op.name not in _ANGLE_PHASES and not _is_identity(op)):
             break
         if len(set(op.qubits)) != len(op.qubits):
             raise ValueError(f"Repeated wire in {op.name}")
+        if op.name in _ANGLE_PHASES and not np.isfinite(op.params[0]):
+            raise ValueError(f"Invalid angle in {op.name}")
         cut -= 1
         cost += _primitive_leaf_cost(op.name, len(op.params))
 
@@ -353,20 +357,35 @@ def _take_suffix(circuit):
     return tuple(op for op in ops[cut:] if not _is_identity(op))
 
 
-def _apply_suffix(bits, gates, *, backward=False):
+def _apply_suffix(bits, gates, *, backward=False, with_phase=False):
     """Update the current batch of output bits in place.
 
     Reverse mode recovers predecessors and the *forward* phase for the
     requested words. Each permutation here is its own inverse.
     """
     wires = bits.T
-    phase = np.zeros(len(bits), dtype=np.int8) if backward else None
+    phase = np.zeros(len(bits), dtype=np.int8) if backward or with_phase else None
+    angles = None
     for op in reversed(gates) if backward else gates:
         name, qs = op.name, op.qubits
         if name in _PHASES:
-            if backward:
+            if phase is not None:
                 selected = wires[qs[0]] & wires[qs[-1]]
                 phase += selected.view(np.int8) * _PHASES[name]
+        elif name in _ANGLE_PHASES:
+            if phase is not None:
+                if angles is None:
+                    angles = np.zeros(len(bits))
+                a, b = wires[qs[0]], wires[qs[-1]]
+                if name == "rz":
+                    scale = a - .5
+                elif name == "crz":
+                    scale = a * (b - .5)
+                elif name == "rzz":
+                    scale = (a ^ b) - .5
+                else:
+                    scale = a & b
+                angles += op.params[0] * scale
         elif name in ("swap", "cswap"):
             a, b = qs[-2:]
             changed = wires[a] ^ wires[b]
@@ -380,7 +399,11 @@ def _apply_suffix(bits, gates, *, backward=False):
             wires[qs[1]] ^= wires[qs[0]]
         else:
             wires[qs[0]] ^= 1
-    return phase
+    if phase is not None:
+        radians = (.25 * np.pi) * (phase % 8)
+        if angles is not None:
+            radians += angles
+        return np.exp(1j * radians)
 
 
 def workspace_default():
@@ -501,9 +524,7 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
                 bits[:, wires] = local
                 amps *= values
         if gates:
-            _apply_suffix(bits, gates)
-            phases = _apply_suffix(bits.copy(), gates, backward=True)
-            amps *= np.exp((0.25j * np.pi) * (phases % 8))
+            amps *= _apply_suffix(bits, gates, with_phase=True)
         packed = np.packbits(bits, axis=1)
         if shots:
             archive.extend(packed.tobytes())
@@ -532,9 +553,7 @@ def _readout(factors, gates, n, shots, seed, top, size, address,
         rows = np.unpackbits(np.frombuffer(packed, np.uint8).reshape(-1, stride), axis=1)[:, -n:]
         amps = np.asarray([amp for _, amp in ranked], dtype=">c16")
         if gates:
-            _apply_suffix(rows, gates)
-            phases = _apply_suffix(rows.copy(), gates, backward=True)
-            amps *= np.exp((0.25j * np.pi) * (phases % 8))
+            amps *= _apply_suffix(rows, gates, with_phase=True)
         return _ranked_record(n, np.packbits(rows, axis=1, bitorder="big").tobytes(), amps, projected=projected)
 
     data = bytearray(8 + _LAYOUT.size)
@@ -576,7 +595,7 @@ def _readout(factors, gates, n, shots, seed, top, size, address,
             padding = -len(wires) % 8
             amps *= np.asarray([readout[i >> padding] for i in indices])
     if phases is not None:
-        amps *= np.exp((0.25j * np.pi) * (phases % 8))
+        amps *= phases
     del factors, readout
     data.extend(amps.tobytes())
     return _seal(data, size, n, address, projected=projected)

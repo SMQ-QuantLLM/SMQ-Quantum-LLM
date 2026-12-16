@@ -127,8 +127,9 @@ def probe(qasm, shots=4096, seed=42, top=16, *, compare=False, top_only=False):
     print(f"Input bits {terminal.input_bits:,}   Virtual tick 2^{terminal.clock_bits:,} − 1")
     print(" → ".join(trace))
     print(f"Oracle invocations {calls['invoke']}   Jumps {calls['wid_jump']}   "
-          f"Full outcome scans {calls['strongest']}   Reference runs {calls['execute_run']}")
+          f"Packed ranking scans {calls['strongest']}   Reference runs {calls['execute_run']}")
     print(f"Oracle handoff {handoff.bit_length():,} bits   Distinct sampled candidates {distinct:,}")
+    print(f"Draws {shots or 4096:,}   Seed {seed}   Record bytes {(position.bit_length()+7)//8:,}")
     print(f"Oracle suspended during jump and read {all(suspended)}")
     print(f"Valid result record {record is not None}")
     if record is None:

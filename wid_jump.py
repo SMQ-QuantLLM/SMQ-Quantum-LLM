@@ -750,6 +750,18 @@ def _mix_rows(table, ops, n):
             dest[...] = value
 
 
+def _draw_indices(cdf, uniforms):
+    """Keep a rounded upper endpoint inside the last nonempty interval."""
+    thresholds = np.minimum(uniforms * cdf[-1], np.nextafter(cdf[-1], 0.))
+    return np.searchsorted(cdf, thresholds, side="right")
+
+
+def _draw_columns(rows, uniforms):
+    cdf = np.cumsum(np.abs(rows)**2, axis=1)
+    cdf /= cdf[:, -1:]
+    return (cdf <= uniforms[:, None]).sum(axis=1)
+
+
 class _CoherentRows:
     """Keep a bounded group's intermediate coefficients until readout.
 
@@ -778,12 +790,10 @@ class _CoherentRows:
         which, index = np.unique(rows, return_inverse=True)
         active = self.rows[which]
         _mix_rows(active.reshape((-1,) + (2,)*self.low), self.deferred, self.n)
-        local = np.cumsum(np.abs(active)**2, axis=1)[index]
         start = np.where(rows, self.cdf[rows - 1], 0.)
         residual = np.minimum((thresholds - start) / (self.cdf[rows] - start),
                               np.nextafter(1., 0.))
-        local /= local[:, -1:]
-        columns = (local <= residual[:, None]).sum(axis=1)
+        columns = _draw_columns(active[index], residual)
         words = (rows << self.low) | columns
         bits = (words[:, None] >> np.arange(self.n - 1, -1, -1)) & 1
         return bits.astype(np.uint8), active[index, columns]
@@ -813,7 +823,7 @@ class _PathPopulation:
 
     def _paths(self, rng, first):
         count = len(first)
-        index = np.searchsorted(self.cdf, first * self.cdf[-1], side="right")
+        index = _draw_indices(self.cdf, first)
         bits = self.words[index].T.copy()
         phase = self.phase[index]
         logs = np.zeros(count)
@@ -840,7 +850,9 @@ class _PathPopulation:
         norm = np.linalg.norm(coeff)
         if not norm:
             raise FloatingPointError("The sampled Wid paths canceled. Increase the number of draws.")
-        return np.unpackbits(unique, axis=1, count=self.n), coeff / norm, transfer
+        nonzero = coeff != 0
+        return (np.unpackbits(unique[nonzero], axis=1, count=self.n),
+                coeff[nonzero] / norm, transfer)
 
     def draw(self, rng, first):
         # Use one coherent estimate across output batches. A final short
@@ -849,26 +861,49 @@ class _PathPopulation:
             initial = first if len(first) >= 256 else np.r_[first, rng.random(256 - len(first))]
             self.population = self._paths(rng, initial)
         paths, coeff, transfer = self.population
-        # The mixture proposes outputs across the entire local product basis.
-        # Correct for interference using all sampled paths for each proposal.
-        weights = np.abs(coeff)**2
-        cdf = weights.cumsum()
-        proposals = max(256, len(first))
-        chosen = np.searchsorted(cdf, rng.random(proposals) * cdf[-1], side="right")
+        # Leave a small set of mixed outputs open when scoring a proposal.
+        # The conditional vectors contain *all* their amplitudes. Resample
+        # only the marginal, then draw the remaining bits independently.
+        # Resampling completed words would clone them even on broad circuits.
         p0 = np.abs(transfer[:, 0, :])**2
-        bits = (rng.random((proposals, self.n)) >=
-                p0[np.arange(self.n), paths[chosen]]).astype(np.uint8)
-        amplitudes, ratios = _score_paths(paths, coeff, transfer, bits)
+        balance = np.mean(paths, axis=0)
+        spread = p0[:, 0] * p0[:, 1] * balance * (1 - balance)
+        k = min(8, self.n)
+        order = np.argsort(-spread, kind="stable")
+        last, prefix = order[:k], order[k:]
+        codes = paths[:, last] @ (1 << np.arange(k - 1, -1, -1))
+        order = codes.argsort(kind="stable")
+        paths, coeff, codes = paths[order], coeff[order], codes[order]
+        gates = transfer[last]
+        paths = paths[:, prefix]
+        cdf = np.cumsum(np.abs(coeff)**2)
+        proposals = max(256, len(first) + len(first)//4)
+        chosen = _draw_indices(cdf, rng.random(proposals))
+        bits = (rng.random((proposals, len(prefix))) >=
+                p0[prefix, paths[chosen]]).astype(np.uint8)
+        conditional, scale, ratios = _condition_paths(
+            paths, coeff, transfer[prefix], bits, codes, 1 << k)
         cumulative = np.cumsum(ratios)
         total = cumulative[-1]
         if not np.isfinite(total) or total <= 0:
             raise FloatingPointError("The sampled Wid outputs have zero mass. Increase the number of draws.")
-        # Systematic resampling retains every row when the weights are equal.
         positions = (rng.random() + np.arange(len(first))) * (total / len(first))
         keep = np.searchsorted(cumulative, np.minimum(positions, np.nextafter(total, 0.)),
                                side="right")
         rng.shuffle(keep)
-        return bits[keep], amplitudes[keep]
+        rows = conditional[keep]
+        del conditional
+        for i, u in enumerate(gates):
+            view = rows.reshape(-1, 2, 1 << (k - 1 - i))
+            a, b = view[:, 0], view[:, 1]
+            zero = u[0, 0]*a + u[0, 1]*b
+            b[:] = u[1, 0]*a + u[1, 1]*b
+            a[:] = zero
+        columns = _draw_columns(rows, rng.random(len(rows)))
+        result = np.empty((len(rows), self.n), np.uint8)
+        result[:, prefix] = bits[keep]
+        result[:, last] = (columns[:, None] >> np.arange(k - 1, -1, -1)) & 1
+        return result, rows[np.arange(len(rows)), columns] * scale[keep]
 
 
 def _overlap_basis(paths, coeff, tail, rng):
@@ -909,15 +944,21 @@ def _overlap_basis(paths, coeff, tail, rng):
     return paths, coeff * phase, tail
 
 
-def _score_paths(paths, coeff, matrices, outputs):
+def _condition_paths(paths, coeff, matrices, outputs, codes, width):
     """Compute the sampled coherent sum and its proposal ratio in small tiles.
+
+    Input paths are sorted by the codes of their still unmeasured bits.
+    Return each row's scale separately to keep conditional probabilities
+    usable when the squared amplitude would underflow.
 
     For binary x,y, log(U[y,x]) has constant, x, y and xy coefficients.
     Evaluate those terms for entire batches. An exact zero is a forbidden
     transition and is masked explicitly.
     """
     a = paths.astype(float)
-    amps = np.empty(len(outputs), complex)
+    columns, starts = np.unique(codes, return_index=True)
+    amps = np.zeros((len(outputs), width), complex)
+    scale = np.empty(len(outputs))
     ratios = np.empty(len(outputs))
     zero = matrices == 0
     entries = np.log(np.where(zero, 1., matrices))
@@ -943,10 +984,13 @@ def _score_paths(paths, coeff, matrices, outputs):
             log[c[None, :] + (bits @ b)[:, None] + bits @ cross > 0] = -np.inf
         peak = log.real.max(axis=1)
         contributions = np.exp(log - peak[:, None]) * coeff
-        value = contributions.sum(axis=1)
-        amps[sl] = np.exp(peak) * value
-        ratios[sl] = np.abs(value)**2 / (np.abs(contributions)**2).sum(axis=1)
-    return amps, ratios
+        # Paths with the same unmeasured word interfere. Distinct
+        # unmeasured words are orthogonal and contribute their squared norms.
+        values = np.add.reduceat(contributions, starts, axis=1)
+        amps[sl, columns] = values
+        scale[sl] = np.exp(peak)
+        ratios[sl] = (np.abs(values)**2).sum(axis=1) / (np.abs(contributions)**2).sum(axis=1)
+    return amps, scale, ratios
 
 
 def _fold_phase_echo(ops, n):
@@ -1044,26 +1088,137 @@ def _reduce_operations(ops):
         if len(reduced) < len(ops):
             ops = reduced
 
-    # A QASM inverse can use a different U3 parameterization. Check the
-    # complex product itself, including the common phase, before removing it.
+    return _cancel_inverses(ops)
+
+
+def _cancel_inverses(ops, rounding=0.):
+    """Pair inverses separated only by operations on disjoint wires.
+
+    Check the full complex product including global phase. For a rounded
+    echo the sum of Frobenius residuals bounds the state error by the
+    triangle inequality. Only the approximate sampler allows that budget.
+    """
     if not any(g == "U" for g, _, _ in ops):
         return ops
-    stack = []
+    live = {}
+    on_wire = {}
     inv = {"CX", "CZ", "SWAP", "CCX", "CSWAP", "H", "X", "Y", "Z"}
-    for op in ops:
+    for i, op in enumerate(ops):
         name, qs, params = op
-        if stack and stack[-1][:2] == op[:2]:
-            if name in inv:
-                stack.pop()
-                continue
-            if name == "U":
-                left = gate_1q(name, stack[-1][2]).numpy().reshape(2, 2)
-                right = gate_1q(name, params).numpy().reshape(2, 2)
-                if np.max(np.abs(right @ left - np.eye(2))) < 32 * np.finfo(float).eps:
-                    stack.pop()
+        stacks = [on_wire.setdefault(q, []) for q in qs]
+        if stacks[0]:
+            prev = stacks[0][-1]
+            if live[prev][:2] == op[:2] and all(s and s[-1] == prev for s in stacks):
+                cancel = name in inv
+                if name == "U":
+                    left = gate_1q(name, live[prev][2]).numpy().reshape(2, 2)
+                    right = gate_1q(name, params).numpy().reshape(2, 2)
+                    residual = np.linalg.norm(right @ left - np.eye(2))
+                    cancel = residual <= 32 * np.finfo(float).eps
+                    if not cancel and residual <= rounding:
+                        rounding -= residual
+                        cancel = True
+                if cancel:
+                    del live[prev]
+                    for s in stacks:
+                        s.pop()
                     continue
-        stack.append(op)
-    return stack
+        live[i] = op
+        for s in stacks:
+            s.append(i)
+    return list(live.values())
+
+
+@lru_cache(maxsize=256)
+def _local_unitary(name, params, size):
+    gate = gate_1q if size == 2 else gate_2q
+    return gate(name, params).numpy().reshape(size, size)
+
+
+class _PairedOutputs:
+    """Draw independent *pairs* when matched gates preserve that factorization."""
+
+    def __init__(self, pairs, states):
+        self.pairs = pairs
+        self.values = states.reshape(len(pairs), 4)
+        self.cdf = np.cumsum(np.abs(self.values)**2, axis=1)
+
+    def draw(self, rng, first):
+        bits = np.empty((len(first), 2*len(self.pairs)), np.uint8)
+        amplitudes = np.ones(len(first), complex)
+        for i, (a, b) in enumerate(self.pairs):
+            u = first if not i else rng.random(len(first))
+            word = _draw_indices(self.cdf[i], u)
+            bits[:, a], bits[:, b] = word >> 1, word & 1
+            amplitudes *= self.values[i, word]
+        return bits, amplitudes
+
+
+def _paired_outputs(n, ops):
+    """Evolve a product of Bell pairs if every paired update stays separable.
+
+    Opposite sides act on disjoint wires. Combine their operations before
+    checking whether the two affected pairs separate again. A failed check
+    abandons the optimization without dropping any component.
+    """
+    m = n // 2
+    if (n % 2 or len(ops) < n or any(g != "H" for g, _, _ in ops[:m]) or
+            any(g != "CX" for g, _, _ in ops[m:n])):
+        return None
+    pairs = [qs for _, qs, _ in ops[m:n]]
+    location = {q: (i, side) for i, pair in enumerate(pairs) for side, q in enumerate(pair)}
+    if len(location) != n or {q[0] for q in pairs} != {qs[0] for _, qs, _ in ops[:m]}:
+        return None
+    sides = [[], []]
+    readout = []
+    for name, qs, params in ops[n:]:
+        i, a = location[qs[0]]
+        j, b = location[qs[-1]]
+        if len(qs) > 2:
+            return None
+        if i == j and (readout or a != b):
+            readout.append((name, qs, params))
+        elif readout or a != b:
+            return None
+        else:
+            sides[a].append((name, params, i, j))
+
+    states = np.tile(np.eye(2, dtype=complex) / np.sqrt(2), (m, 1, 1))
+
+    def updates(side):
+        for name, params, i, j in sides[side]:
+            if i != j:
+                yield (i, j), _local_unitary(name, params, 4)
+            else:
+                u = _local_unitary(name, params, 2)
+                states[i] = states[i] @ u.T if side else u @ states[i]
+        yield None, None
+
+    for (left, u), (right, v) in zip(updates(0), updates(1)):
+        if left != right:
+            return None
+        if left is None:
+            break
+        i, j = left
+        combined = u @ np.kron(states[i], states[j]) @ v.T
+        cross = combined.reshape(2, 2, 2, 2).transpose(0, 2, 1, 3).reshape(4, 4)
+        row, col = divmod(np.abs(cross).argmax(), 4)
+        x, y = cross[:, col], cross[row] / cross[row, col]
+        if np.max(np.abs(cross - np.outer(x, y))) > 32 * np.finfo(float).eps:
+            return None
+        states[i] = (x / np.linalg.norm(x)).reshape(2, 2)
+        states[j] = (y / np.linalg.norm(y)).reshape(2, 2)
+
+    for name, qs, params in readout:
+        i, side = location[qs[0]]
+        if len(qs) == 1:
+            u = _local_unitary(name, params, 2)
+            states[i] = states[i] @ u.T if side else u @ states[i]
+        else:
+            u = _local_unitary(name, params, 4)
+            target = states[i].T if side else states[i]
+            target[:] = (u @ target.ravel()).reshape(2, 2)
+    return _PairedOutputs(pairs, states)
 
 
 class _OracleGroup:
@@ -1111,8 +1266,18 @@ class _OracleGroup:
                 self.basis = _CoherentRows(n, state, num*a, den*b, prefix[idx+1:], tail)
                 return
             if len(state) > _WORKING_TERMS:
+                self.basis = _paired_outputs(n, ops)
+                if self.basis is not None:
+                    return
                 self.projected = True
-                self.basis = _PathPopulation(n, state, prefix[idx+1:], tail)
+                # Decimal QASM can round an inverse slightly. If the
+                # entire remaining circuit reduces to independent rotations
+                # within a small total error, retain that interference.
+                echo = _cancel_inverses(ops, rounding=np.sqrt(np.finfo(float).eps))
+                if len(echo) < len(ops) and all(len(qs) == 1 for _, qs, _ in echo):
+                    self.basis = _FinalBasis(n, echo, {0: (1, 0)}, 1, 1)
+                else:
+                    self.basis = _PathPopulation(n, state, prefix[idx+1:], tail)
                 return
             num *= a
             den *= b
@@ -1128,7 +1293,7 @@ class _OracleGroup:
     def draw(self, rng, first):
         if self.basis is not None:
             return self.basis.draw(rng, first)
-        indices = np.searchsorted(self.cdf, first * self.cdf[-1], side="right")
+        indices = _draw_indices(self.cdf, first)
         return self.words[indices], self.amplitudes[indices]
 
 
