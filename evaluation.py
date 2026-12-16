@@ -549,6 +549,7 @@ def _sample_counts_from_state(
     width_max = max(local[0].size(1) for _, local in register_states(state))
     eff_batch = max(1, min(batch, (1 << 14) // max(1, width_max)))
     samplers = {}
+    direct = {}
     for _, local in register_states(state):
         if isinstance(local[1], TensorRegister):
             readout = local[1]
@@ -560,19 +561,31 @@ def _sample_counts_from_state(
                     triple_moments, coherent=triple_coherent,
                     correction=getattr(model, "triple_correction", None),
                 )
+                from .triple_householder import HouseholderReadout
+                if temp == 1. and isinstance(readout, HouseholderReadout):
+                    direct[id(local[1])] = readout
+                    eff_batch = min(eff_batch, readout.draw_batch)
+                    continue
             eff_batch = min(eff_batch, readout.readout_batch)
             if (getattr(local[1], "geometry", None) is not None
                     and not model.training and local[0].dtype == torch.float32):
                 samplers[id(local[1])] = _GeometrySampler(
                     model, local, temp, readout=readout, enforce_parities=use_triple
                 )
-    # A single RNG stream gives identical subcircuits independent draws.
+    # Keep a single NumPy stream across QR registers so identical
+    # subcircuits get independent draws. Other samplers use the Torch RNG.
+    if direct:
+        rng = np.random.default_rng(gen.initial_seed())
+        direct = {key: view.draw_batches(shots, eff_batch, rng, device) for key, view in direct.items()}
     counts = Counter()
     done = 0
     while done < shots:
         b = min(eff_batch, shots - done)
         bits = torch.zeros((b, n), dtype=torch.long, device=device)
         for wires, local in register_states(state):
+            if id(local[1]) in direct:
+                bits[:, wires] = next(direct[id(local[1])])
+                continue
             sampler = samplers.get(id(local[1]))
             if sampler is not None:
                 bits[:, wires] = sampler.sample(b, gen)

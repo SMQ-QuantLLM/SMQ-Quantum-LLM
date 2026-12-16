@@ -131,6 +131,49 @@ class HouseholderReadout:
         self.levels = _levels(mass)
         self.nbytes = left.nbytes + right.nbytes + sum(x.nbytes for x in self.levels)
         self.readout_batch = (available - self.nbytes) // (128 * (self.n + len(right)))
+        # At unit temperature we only need two indices per shot and a
+        # single right-block distribution, even for repeated prefixes.
+        self.draw_batch = max(1, (available - self.nbytes - 64 * (len(left) + len(right))) // 128)
+
+    def _support(self, mass, start, stop, previous=0):
+        """Restrict a block distribution to the proven affine checks."""
+        for wire, mask in self.constraints.items():
+            if start <= wire < stop:
+                fixed = mask >> self.n
+                parity = 1 << (stop - 1 - wire)
+                for i in _bits(mask & ((1 << self.n) - 1)):
+                    if i < start:
+                        fixed ^= (previous >> (start - 1 - i)) & 1
+                    else:
+                        parity ^= 1 << (stop - 1 - i)
+                allowed = (np.bitwise_count(np.arange(len(mass)) & parity) & 1) == fixed
+                mass = np.where(allowed, mass, 0.)
+        total = mass.sum()
+        if not np.isfinite(total) or total <= 0:
+            raise FloatingPointError("No probability mass on the allowed Householder outcomes")
+        return mass / total
+
+    def draw_batches(self, shots, batch, rng, device):
+        """Draw whole blocks from the Born rule before splitting for delivery."""
+        marginal = self._support(self.levels[-1].ravel(), 0, self.cut)
+        limit = max(1, self.draw_batch // batch) * batch
+        for offset in range(0, shots, limit):
+            first = rng.choice(len(self.left), size=min(limit, shots - offset), p=marginal)
+            second = np.empty_like(first)
+            # Match the experiment's sorted prefixes and stable draw order.
+            order = np.argsort(first, kind="stable")
+            labels, counts = np.unique(first[order], return_counts=True)
+            start = 0
+            for label, count in zip(labels, counts):
+                rows = order[start:start + count]
+                mass = np.abs(self.right @ self.left[label])**2
+                prob = self._support(mass, self.cut, self.n, int(label))
+                second[rows] = rng.choice(len(self.right), size=count, p=prob)
+                start += count
+            for i in range(0, len(first), batch):
+                words = (first[i:i + batch] << (self.n - self.cut)) | second[i:i + batch]
+                bits = (words[:, None] >> np.arange(self.n - 1, -1, -1)) & 1
+                yield torch.as_tensor(bits, dtype=torch.long, device=device)
 
     def _conditional(self, pair, bits, wire):
         if wire not in self.constraints:
