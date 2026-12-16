@@ -24,6 +24,7 @@ class TripleRegister(TensorRegister):
         self.geometry = None
         self._moments = None
         self._parity = None
+        self._separator = None
         self._standard = None
         self._constraints = {}
         self.parity_info = None
@@ -94,7 +95,8 @@ class TripleRegister(TensorRegister):
             return self.geometry.readout_batch
         return max(1, (self.budget - self.storage) // (128 * self.n))
 
-    def sampling_view(self, moment_order=None, *, coherent=False, correction=None, sign_sampler=None):
+    def sampling_view(self, moment_order=None, *, coherent=False, correction=None, sign_sampler=None,
+                      direct=False):
         """Try global readout before either local moments or a full sign sum."""
         if moment_order is None and not coherent:
             return self
@@ -157,6 +159,18 @@ class TripleRegister(TensorRegister):
             )
             return self._parity
 
+        # A global parity group can be too wide even when very few field
+        # signs connect two groups of outputs. Only direct Born draws may
+        # change wire order. Tempered decoding needs the original prefixes.
+        if direct and "peak_amplitude_rank" in self.parity_info:
+            if self._separator is None:
+                from .triple_separator import shared_sign_readout
+                self._separator = shared_sign_readout(field, self._constraints, self.budget - self.storage)
+                if self._separator is not None:
+                    self.storage += self._separator.nbytes
+            if self._separator is not None:
+                return self._separator
+
         reason = self.parity_info["reason"]
         if coherent:
             # The direct Triple field streams sign assignments if its paired
@@ -195,9 +209,11 @@ class TripleRegister(TensorRegister):
         return self._moments
 
     def neural_amplitude_plan(self, max_bond, *, correction=None):
-        """Read only Triple parity plans. Never request a vertex-field sweep."""
+        """Reuse a completed complex readout or build a Triple parity plan."""
         from .triple_amplitudes import AmplitudePlan, AmplitudesUnavailable, compile_amplitudes
 
+        if self._separator is not None:
+            return self._separator
         if max_bond is not None and getattr(self._parity, "columns", None) is not None:
             return self._parity
         if self._neural_plan is not None and self._neural_plan[0] == max_bond:
@@ -219,6 +235,8 @@ class TripleRegister(TensorRegister):
 
     def triple_log_amplitudes(self, bits):
         """Bounded complex readout, independent of the sampled probabilities."""
+        if self._separator is not None:
+            return self._separator.log_amplitudes(bits)
         if getattr(self._parity, "columns", None) is not None:
             return self._parity.log_amplitudes(bits)
         if isinstance(self.geometry, TetrahedralMap):

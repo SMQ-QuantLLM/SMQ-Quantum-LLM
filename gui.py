@@ -468,6 +468,8 @@ class _StudioJobs:
                     complete = all(getattr(getattr(reg, "_parity", None), "columns", None) is not None
                                    for reg in registers)
                     notes = ["Triple direct sampling · Parity readout"]
+                    separators = [reg._separator for reg in registers
+                                  if temp == 1. and getattr(reg, "_separator", None) is not None]
                     if views or parity:
                         notes = [Message("Triple approximate sampling · Order {} · Fidelity unknown",
                                          5 if use_signs else triple_moments)]
@@ -487,6 +489,11 @@ class _StudioJobs:
                                              sum(s["pairs"] for s in sign_info)))
                     if use_signs and views:
                         notes.append("Sign sampling unavailable · Using local moments")
+                    if separators:
+                        if len(separators) == len(registers):
+                            notes = ["Triple · Direct Born sampling from learned gates"]
+                        notes.append(Message("Coherent readout · {} shared signs",
+                                             sum(view.shared_signs for view in separators)))
                     if parity:
                         width = max(info["largest_support"] for info in parity)
                         error = max(info["relative_operator_error_bound"] for info in parity)

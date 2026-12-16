@@ -257,32 +257,21 @@ def _is_inverse_gate(prev, cur) -> bool:
     return False
 
 
-def _simplify_push(out: list, op) -> bool:
-    """Apply one cancellation step of ``simplify_gate_ops`` to the running list."""
-    name, qs, ps = op
-    cur = (name, tuple(qs), tuple(ps))
-    qset = set(cur[1])
-    j = len(out) - 1
-    cancelled = False
-    while j >= 0:
-        prev = out[j]
-        if qset.isdisjoint(prev[1]):
-            j -= 1
-            continue
-        if _is_inverse_gate(prev, cur):
-            out.pop(j)
-            cancelled = True
-        break
-    if not cancelled:
-        out.append(cur)
-    return cancelled
-
-
 def simplify_gate_ops(ops):
-    out = []
-    for op in _phase_blocks(ops):
-        _simplify_push(out, op)
-    return [item for op in out for item in _expand_block(op)]
+    return list(iter_simplified_ops(ops, window=0))
+
+
+def _wire_basis(op, q):
+    """Pauli basis in which this operator is diagonal on wire q, if known."""
+    name, wires, params = op
+    if name in ("CZ", "CP", "Z", "RZ", "S", "SDG", "T", "TDG"):
+        return "Z"
+    if name in ("X", "RX", "SX", "SXDG"):
+        return "X"
+    if name == "CX" or name == "_PHASE_BLOCK":
+        # The protected H CCX H block is a CCZ.
+        return "Z" if q != wires[-1] or len(params) == 17 else "X"
+    return None
 
 
 STREAM_SIMPLIFY_WINDOW = int(os.environ.get("SMQ_STREAM_SIMPLIFY_WINDOW", "16384"))
@@ -308,16 +297,40 @@ class _StreamingSimplifier:
                 st.pop()
         return st or []
 
+    def _inverse(self, cur):
+        # An inverse may be hidden behind controlled operations. On every
+        # shared wire require the same basis all the way to the matched slot.
+        candidate = None
+        # Start on the shortest stack so a fresh target of a common control
+        # immediately rules out cancellation.
+        for q in sorted(cur[1], key=lambda q: len(self.per_q.get(q, ()))):
+            basis = _wire_basis(cur, q)
+            for sid in reversed(self._clean(q)):
+                prev = self.slots.get(sid)
+                if prev is None:
+                    continue
+                if _is_inverse_gate(prev, cur):
+                    # Crossing a controlled gate must also preserve global
+                    # phase. A lone 2*pi spin rotation contributes a minus.
+                    if (sid != self.per_q[q][-1] and cur[0] in ("RX", "RZ")
+                            and prev[2][0] != -cur[2][0]):
+                        return None
+                    if candidate is not None and candidate != sid:
+                        return None
+                    candidate = sid
+                    break
+                if basis is None or prev[1] == cur[1] or _wire_basis(prev, q) != basis:
+                    return None
+            else:
+                return None
+        return candidate
+
     def push(self, op) -> list:
         name, qs, ps = op
         cur = (name, tuple(qs), tuple(ps))
         qset = cur[1]
-        cand = -1
-        for q in qset:
-            st = self._clean(int(q))
-            if st and st[-1] > cand:
-                cand = st[-1]
-        if cand >= 0 and _is_inverse_gate(self.slots[cand], cur):
+        cand = self._inverse(cur)
+        if cand is not None:
             del self.alive[cand]
             del self.slots[cand]
         else:

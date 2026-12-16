@@ -285,6 +285,9 @@ class LLMQuantumSimulator:
                     raise AmplitudesUnavailable("No one-pass Triple projection fits the workspace.")
                 del grouped
             readers.append((wires, plan))
+            if hasattr(plan, "shared_signs"):
+                info["shared_signs"] = max(info.get("shared_signs", 0), plan.shared_signs)
+                continue
             if hasattr(plan, "sign_width"):
                 sign_work += plan.work_per_term * plan.term_count * len(bitstrings)
                 if max_sign_work is not None and sign_work > max_sign_work:

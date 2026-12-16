@@ -574,7 +574,7 @@ def _sample_counts_from_state(
                 readout = local[1].sampling_view(
                     triple_moments, coherent=triple_coherent,
                     correction=getattr(model, "triple_correction", None),
-                    sign_sampler=sign_sampler,
+                    sign_sampler=sign_sampler, direct=temp == 1.,
                 )
                 from .triple_householder import HouseholderReadout
                 signs = sign_sampler is not None and isinstance(readout, SignReadout)
