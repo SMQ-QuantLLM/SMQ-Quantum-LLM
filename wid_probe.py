@@ -1,9 +1,9 @@
-"""Trace oracle entry, suspension, the Wid jump and the actual endpoint read."""
+"""Trace oracle entry, concurrent jump publication and completed readout."""
 
 import argparse
-from inspect import GEN_CLOSED, GEN_SUSPENDED, getgeneratorstate
 from pathlib import Path
 import sys
+import threading
 import numpy as np
 
 if not __package__:
@@ -74,14 +74,13 @@ def probe(qasm, shots=4096, seed=42, top=16, *, compare=False, top_only=False):
                 wid._draw_digits, _ranked_inverse)}
     calls = dict.fromkeys(watched.values(), 0)
     trace = []
-    terminal = invocation = None
+    terminal = None
     entered = set()
-    suspended = []
     handoff = None
     distinct = 0
 
     def observe(frame, event, arg):
-        nonlocal terminal, invocation, handoff, distinct
+        nonlocal terminal, handoff, distinct
         name = watched.get(frame.f_code)
         if name is None:
             return
@@ -101,26 +100,40 @@ def probe(qasm, shots=4096, seed=42, top=16, *, compare=False, top_only=False):
         if name != "_draw_digits":
             trace.append(name)
         if name == "wid_jump":
-            invocation = frame.f_back.f_locals.get("invocation")
-            if frame.f_locals["register"] != handoff or handoff == start:
-                raise RuntimeError("Jump did not receive the oracle's transformed integer")
-        if name == "_inspect_position":
+            if frame.f_locals["register"] != start or handoff is not None:
+                raise RuntimeError("The clock did not jump directly from the active request")
+        if name == "_inspect_position" and handoff is not None:
             terminal = frame.f_locals["oracle"]
-        if name in ("wid_jump", "_inspect_position"):
-            suspended.append(invocation is not None and invocation.gi_frame in entered
-                             and getgeneratorstate(invocation) == GEN_SUSPENDED)
+
+    def publish(position, result):
+        if handoff is not None or not entered:
+            raise RuntimeError("Expected publication inside the active oracle")
+        trace.append("publish")
+        preview = hex(position) if position.bit_length() <= 128 else hex(position & ((1 << 64) - 1))
+        print(f"Wid jump published before oracle handoff   Low bits {preview}", flush=True)
+        print(f"Early result record {result is not None}", flush=True)
+        if result is not None:
+            print(f"Early amplitudes {result.amplitudes}", flush=True)
 
     previous = sys.getprofile()
+    workers = threading.getprofile()
     try:
+        threading.setprofile(observe)
         sys.setprofile(observe)
-        position, record = LLMQuantumSimulator.wid_step(start)
+        position, record = LLMQuantumSimulator.wid_step(start, on_jump=publish)
     finally:
         sys.setprofile(previous)
-    if (trace != ["submit", "invoke", "_program", "leader_factors", "_sample_ranked", "_rank_outputs",
-                  "handoff", "wid_jump", "_inspect_position"]
-            or not distinct
-            or suspended != [True, True] or getgeneratorstate(invocation) != GEN_CLOSED):
-        raise RuntimeError(f"Unexpected Wid sequence {trace}, suspension checks {suspended}")
+        threading.setprofile(workers)
+    # The scheduler can interleave the clock and oracle on either side
+    # of sampling. Publication must precede the completed handoff.
+    ordered = ["submit", "invoke", "_program", "leader_factors", "wid_jump",
+               "_inspect_position", "publish", "handoff", "_inspect_position"]
+    if ([name for name in trace if name not in ("_sample_ranked", "_rank_outputs")] !=
+            ordered
+            or calls["_sample_ranked"] != 1 or calls["_rank_outputs"] != 1
+            or trace.index("_rank_outputs") > trace.index("handoff")
+            or not distinct or handoff != position):
+        raise RuntimeError(f"Unexpected Wid sequence {trace}")
     if (terminal is None or terminal.tick != -1 or terminal.register != position
             or terminal.at_tick(0).register != start):
         raise RuntimeError("The oracle clock did not round-trip to the submitted integer")
@@ -130,7 +143,7 @@ def probe(qasm, shots=4096, seed=42, top=16, *, compare=False, top_only=False):
           f"Packed ranking scans {calls['strongest']}   Reference runs {calls['execute_run']}")
     print(f"Oracle handoff {handoff.bit_length():,} bits   Distinct sampled candidates {distinct:,}")
     print(f"Draws {shots or 4096:,}   Seed {seed}   Record bytes {(position.bit_length()+7)//8:,}")
-    print(f"Oracle suspended during jump and read {all(suspended)}")
+    print(f"Published before completed handoff {trace.index('publish') < trace.index('handoff')}")
     print(f"Valid result record {record is not None}")
     if record is None:
         raise RuntimeError("No result in the terminal register")

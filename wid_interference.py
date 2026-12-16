@@ -1,0 +1,278 @@
+"""Full complex Wid readout, including groups wider than the row cache."""
+
+from itertools import groupby
+
+import numpy as np
+
+from .wid_jump import _bits_for_words, _draw_indices, _matrix, _mix_rows, _positions
+
+
+def _parallel_cz(ops):
+    """Schedule disjoint CZs first within each uninterrupted commuting run."""
+    for cz, run in groupby(ops, lambda op: op[0] == "CZ"):
+        if not cz:
+            yield from run
+            continue
+        layers, busy = [], {}
+        for op in run:
+            a, b = op[1]
+            used = busy.get(a, 0) | busy.get(b, 0)
+            bit = (used + 1) & ~used
+            layer = bit.bit_length() - 1
+            if layer == len(layers):
+                layers.append([])
+            layers[layer].append(op)
+            busy[a] = busy.get(a, 0) | bit
+            busy[b] = busy.get(b, 0) | bit
+        for layer in layers:
+            yield from layer
+
+
+def _schedule(n, ops, capacity):
+    """Choose finished outputs by the size of their outstanding input cones."""
+    cones, support = [0] * n, [1 << q for q in range(n)]
+    for i, (_, qs, _) in enumerate(ops):
+        gates, wires = 1 << i, 0
+        for q in qs:
+            gates |= cones[q]
+            wires |= support[q]
+        for q in qs:
+            cones[q], support[q] = gates, wires
+
+    seen = done = retired = 0
+    active, stages = [], []
+    pending = list(range(n))
+    while pending:
+        q = min(pending, key=lambda q: (support[q] & ~seen).bit_count())
+        new = list(_positions(support[q] & ~seen))
+        seen |= support[q]
+        active.extend(new)
+        if len(active) > capacity:
+            return None
+        # Finish every output whose inputs are already live. In a dense
+        # circuit this shares one complete calculation across all draws.
+        added = 0
+        for w in active:
+            if not support[w] & ~seen:
+                added |= cones[w]
+        added &= ~done
+        done |= added
+        index = {wire: j for j, wire in enumerate(active)}
+        gates = []
+        for i in _positions(added):
+            name, qs, params = ops[i]
+            gates.append((name, tuple(index[w] for w in qs), params))
+        # A wire is final only after its entire ordered gate history ran.
+        ready = [w for w in active if not cones[w] & ~done]
+        retired |= sum(1 << w for w in ready)
+        pending = [w for w in pending if not (retired >> w) & 1]
+        live = [w for w in active if not (retired >> w) & 1]
+        axes = (0, *(index[w] + 1 for w in ready + live))
+        stages.append((len(new), gates, ready, axes))
+        active = live
+    return stages
+
+
+class _ActiveRows:
+    """Retire measured wires, preserving the whole conditional ket and its phase."""
+
+    def __init__(self, n, stages, available, progress):
+        self.n, self.stages, self.progress = n, stages, progress
+        # The first ket is shared by all draws. Only later stages can need
+        # separate storage for each distinct prefix.
+        self.batch = available // 16
+        retired = 0
+        for _, _, ready, axes in stages:
+            fits = available // (16 << (len(axes) - 1))
+            if retired >= fits.bit_length():
+                self.batch = min(self.batch, fits)
+            retired += len(ready)
+
+    def draw(self, rng, first):
+        bits = np.empty((len(first), self.n), np.uint8)
+        values = np.empty(len(first), complex)
+        for start in range(0, len(first), self.batch):
+            end = min(len(first), start + self.batch)
+            size = end - start
+            state = np.ones((1, 1), complex)
+            rows = np.zeros(size, np.intp)
+            scale = np.ones(size)
+            for j, (new, gates, ready, axes) in enumerate(self.stages):
+                if self.progress:
+                    self.progress("frontier", start, len(first), j, len(self.stages))
+                width = len(axes) - 1
+                if new:
+                    expanded = np.zeros((len(state), 1 << width), complex)
+                    expanded[:, ::(1 << new)] = state
+                    state = expanded
+                    del expanded
+                table = state.reshape((-1,) + (2,) * width)
+                _mix_rows(table, gates, width, self.progress)
+                out = table.transpose(axes).reshape(len(state), 1 << len(ready), -1)
+                m = np.einsum("ijk,ijk->ij", out.real, out.real)
+                m += np.einsum("ijk,ijk->ij", out.imag, out.imag)
+                cdf = m.cumsum(axis=1)
+                u = first[start:end] if j == 0 else rng.random(size)
+                # Query the shared CDF for each prefix without duplicating it per shot.
+                if len(state) == 1:
+                    chosen = _draw_indices(cdf[0], u)
+                else:
+                    totals = cdf[rows, -1]
+                    thresholds = np.minimum(u * totals, np.nextafter(totals, 0.))
+                    chosen = np.zeros(size, np.intp)
+                    for k in reversed(range(len(ready))):
+                        candidate = chosen + (1 << k)
+                        chosen = np.where(cdf[rows, candidate-1] <= thresholds, candidate, chosen)
+                bits[start:end, ready] = (chosen[:, None] >> np.arange(len(ready)-1, -1, -1)) & 1
+                norm = np.sqrt(m[rows, chosen])
+                if not np.all(np.isfinite(norm) & (norm > 0)):
+                    raise FloatingPointError("Invalid Wid conditional probability")
+                scale *= norm
+                indices, rows = np.unique(rows * m.shape[1] + chosen, return_inverse=True)
+                state = out[indices // m.shape[1], indices % m.shape[1]]
+                state /= np.sqrt(m.ravel()[indices, None])
+                del table, out, cdf, m
+            values[start:end] = state[rows, 0] * scale
+        return bits, values
+
+
+def _sliced_gate(op, fixed, local):
+    """Split a gate by its external output and input bits, retaining both signs."""
+    name, qs, params = op
+    cols, a, b = _matrix(name, params, len(qs))
+    external = sum(1 << fixed[q] for q in qs if q in fixed)
+    active = tuple(local[q] for q in qs if q in local)
+    def parts(code):
+        word = col = 0
+        for j, q in enumerate(qs):
+            bit = (code >> (len(qs) - 1 - j)) & 1
+            if q in fixed:
+                word |= bit << fixed[q]
+            else:
+                col = (col << 1) | bit
+        return word, col
+
+    blocks = {}
+    dim = 1 << len(active)
+    for src, transitions in enumerate(cols):
+        x, c = parts(src)
+        for dst, r, i in transitions:
+            y, d = parts(dst)
+            block = blocks.setdefault(y, {}).setdefault(x, np.zeros((dim, dim), complex))
+            block[d, c] = complex(r*a/b, i*a/b)
+    return external, active, blocks
+
+
+class _StreamedRows:
+    """Resolve one output block at a time. Never sample a boundary history."""
+
+    def __init__(self, n, ops, width, progress):
+        self.n, self.width, self.progress = n, width, progress
+        # Keep frequently mixed wires resident. Diagonal gates and unchanged
+        # controls don't introduce extra predecessor choices on a sliced wire.
+        changes = [0] * n
+        for g, qs, params in ops:
+            cols = _matrix(g, params, len(qs))[0]
+            mask = 0
+            for src, col in enumerate(cols):
+                for dst, _, _ in col:
+                    mask |= src ^ dst
+            for j, q in enumerate(reversed(qs)):
+                changes[q] += (mask >> j) & 1
+        high = sorted(range(n), key=changes.__getitem__)[:n-width]
+        fixed = {q: i for i, q in enumerate(reversed(high))}
+        low = [q for q in range(n) if q not in fixed]
+        local = {q: i for i, q in enumerate(low)}
+        self.order = high + low
+        self.crossings, self.runs = [], [[]]
+        for op in ops:
+            g, qs, p = op
+            if all(q in local for q in qs):
+                self.runs[-1].append((g, tuple(local[q] for q in qs), p))
+            else:
+                self.crossings.append(_sliced_gate(op, fixed, local))
+                self.runs.append([])
+
+    def _histories(self, word):
+        # Explicit DFS. At depth zero the external input must be |0...0>.
+        path = [None] * len(self.crossings)
+        stack = [(len(path), word, 1.+0j, None)]
+        visits = 0
+        while stack:
+            j, current, weight, matrix = stack.pop()
+            if matrix is not None:
+                path[j] = matrix
+            visits += 1
+            if self.progress and visits % 2048 == 0:
+                self.progress("blocks", word, self.n-self.width, visits, 0)
+            if not j:
+                if current == 0:
+                    yield path, weight
+                continue
+            mask, axes, blocks = self.crossings[j-1]
+            for src, matrix in blocks.get(current & mask, {}).items():
+                factor = weight if axes else weight * matrix[0, 0]
+                stack.append((j-1, (current & ~mask) | src, factor, matrix))
+
+    def _block(self, word):
+        width = self.width
+        total = np.zeros(1 << width, complex)
+        for h, (path, weight) in enumerate(self._histories(word)):
+            if self.progress:
+                self.progress("blocks", word, self.n-width, h, 0)
+            table = np.zeros((2,) * width, complex)
+            table.flat[0] = weight
+            for i, matrix in enumerate(path):
+                if self.progress and i % 32 == 0:
+                    self.progress("blocks", word, self.n-width, h, 0)
+                _mix_rows(table[None], self.runs[i], width)
+                axes = self.crossings[i][1]
+                if axes:
+                    front = np.moveaxis(table, axes, range(len(axes)))
+                    front[:] = (matrix @ front.reshape(len(matrix), -1)).reshape(front.shape)
+            _mix_rows(table[None], self.runs[-1], width)
+            total += table.ravel()
+        return total
+
+    def draw(self, rng, first):
+        order = first.argsort()
+        draws = first[order]
+        bits = np.empty((len(first), self.n), np.uint8)
+        amps = np.empty(len(first), complex)
+        width = self.n - self.width
+        offset = error = 0.
+        start = 0
+        # Unitary input gives total probability one. Sweep sorted thresholds
+        # once, checking the norm separately from the ranking and shot count.
+        for word in range(1 << width):
+            if self.progress:
+                self.progress("blocks", word, width, 0, 0)
+            values = self._block(word)
+            mass = np.abs(values)**2
+            weight = mass.sum() - error
+            stop = offset + weight
+            error = (stop - offset) - weight
+            end = int(np.searchsorted(draws, stop, side="left"))
+            if end > start:
+                rows = order[start:end]
+                idx = _draw_indices(mass.cumsum(), (draws[start:end] - offset) / (stop - offset))
+                bits[np.ix_(rows, self.order)] = _bits_for_words(
+                    [(word << self.width) | int(k) for k in idx], self.n)
+                amps[rows] = values[idx]
+            start, offset = end, stop
+        if not np.isclose(offset, 1., rtol=1e-9, atol=0) or start != len(first):
+            raise FloatingPointError(f"Wid interference sum has probability {offset}")
+        return bits, amps
+
+
+def full_readout(n, ops, budget, progress):
+    """Plan conditional readout first, then stream coherent output blocks."""
+    ops = list(_parallel_cz(ops))
+    # Reserve scratch for the gate kernel, CDFs and conditioning. Batch
+    # large populations independently of the total number of shots.
+    available = max(16, budget // 8)
+    capacity = min(62, (available // 16).bit_length() - 1)
+    stages = _schedule(n, ops, capacity)
+    if stages is not None:
+        return _ActiveRows(n, stages, available, progress)
+    return _StreamedRows(n, ops, capacity, progress)

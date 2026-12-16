@@ -9,7 +9,7 @@ Each independent group reads its own terminal digits of that inverse.
 A connected group can still require exponentially many bits.
 """
 
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from functools import lru_cache
 from heapq import merge, nsmallest
@@ -219,6 +219,63 @@ def _cancelled_cz(circuit):
     return skip
 
 
+@lru_cache(maxsize=256)
+def _conjugate_gates(name, params, other, other_params, arity):
+    """Compare full gate entries, including global phase, without a tolerance."""
+    left, a, b = _matrix(name, params, arity)
+    right, c, d = _matrix(other, other_params, arity)
+    return a == c and b == d and right == [
+        [(dst, real, -imag) for dst, real, imag in col] for col in left]
+
+
+def _cancelled_mirror(ops):
+    """Remove U and U* acting on opposite ends of untouched Bell pairs.
+
+    A gate can move up to the Bell preparation only when it is first on
+    every operand. A mismatch stays in the queues and blocks cancellation
+    through its entire dependency cone, including later gates on other pairs.
+    """
+    seen, plus = set(), set()
+    mate, pending = {}, {}
+    for i, (name, qs, _) in enumerate(ops):
+        if name == "H" and qs[0] not in seen:
+            plus.add(qs[0])
+        else:
+            if name == "CX" and qs[0] in plus and qs[1] not in seen:
+                a, b = qs
+                mate[a], mate[b] = b, a
+                pending[a], pending[b] = deque(), deque()
+            else:
+                for q in qs:
+                    if q in pending:
+                        pending[q].append(i)
+            plus.difference_update(qs)
+        seen.update(qs)
+
+    skip = set()
+    ready = list(mate)
+    while ready:
+        q = ready.pop()
+        left, right = pending[q], pending[mate[q]]
+        if not left or not right:
+            continue
+        i, j = left[0], right[0]
+        name, qs, params = ops[i]
+        other, partners, other_params = ops[j]
+        if i == j or tuple(mate.get(w) for w in qs) != partners:
+            continue
+        if (any(pending[w][0] != i for w in qs) or
+                any(pending[w][0] != j for w in partners)):
+            continue
+        if not _conjugate_gates(name, params, other, other_params, len(qs)):
+            continue
+        skip.update((i, j))
+        for w in qs + partners:
+            pending[w].popleft()
+        ready.extend(qs)
+    return skip
+
+
 def _groups(circuit, progress_cb, gate_cb, *, ranked=False):
     """Connected wire groups after the reversible readout has been removed."""
     parent = {}
@@ -231,19 +288,26 @@ def _groups(circuit, progress_cb, gate_cb, *, ranked=False):
             q = parent[q]
         return q
 
+    ops = []
     steps = 0
     for i, (name, qs, params, size) in enumerate(_gates(circuit)):
         if len(set(qs)) != len(qs) or not np.isfinite(params).all():
             raise ValueError(f"Invalid gate {name} on wires {qs}")
         if i not in skip:
-            root = find(qs[0])
-            for q in qs[1:]:
-                parent[find(q)] = root
+            ops.append((name, qs, params))
         steps += size
         if gate_cb:
             gate_cb(steps, circuit.primitive_count, name, qs, params)
         if progress_cb and (steps == circuit.primitive_count or steps % 256 == 0):
             progress_cb(steps, circuit.primitive_count)
+    # Group only the residual interactions. Keep both preparation gates
+    # for each Bell pair, so every connected component has its original input.
+    skip = _cancelled_mirror(ops)
+    for i, (_, qs, _) in enumerate(ops):
+        if i not in skip:
+            root = find(qs[0])
+            for q in qs[1:]:
+                parent[find(q)] = root
     indices = {}
     for q in sorted(parent):
         group = indices.setdefault(find(q), {})
@@ -251,7 +315,7 @@ def _groups(circuit, progress_cb, gate_cb, *, ranked=False):
     if not indices:
         return [((), ())]
     programs = {key: [] for key in indices}
-    for i, (name, qs, params, _) in enumerate(_gates(circuit)):
+    for i, (name, qs, params) in enumerate(ops):
         if i in skip:
             continue
         key = find(qs[0])

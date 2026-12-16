@@ -606,25 +606,46 @@ def _probable_half_cutoff(bits, magnitudes):
     return ordered[rank] if rank < len(ordered) else 0.
 
 
+def _sparse_products(factors, n, top):
+    """Combine independent, fully evolved groups without a joint state table."""
+    from .wid_jump import WID_LEADERS, _bits_for_words, _select_leaders
+
+    limit = min(top, WID_LEADERS)
+    best = [(-1., 0, 1.+0j)]
+    for wires, group in factors:
+        local = []
+        for i in np.argsort(-np.abs(group.amplitudes), kind="stable")[:limit]:
+            word = sum(1 << (n - 1 - q) for q, bit in zip(wires, group.words[i]) if bit)
+            local.append((word, complex(group.amplitudes[i])))
+        # A discarded prefix has at least 'limit' stronger or equally strong
+        # alternatives for every continuation. The suffix only permutes and
+        # phases words, so no discarded term can interfere with a winner.
+        best = _select_leaders(((-abs(a*b), x | y, a*b) for _, x, a in best
+                                for y, b in local), limit)
+    bits = _bits_for_words([word for _, word, _ in best], n)
+    return bits, np.array([amp for _, _, amp in best])
+
+
 def _sparse_ranking(factors, gates, n, top):
-    """Rank the complete sparse support when it fits in one readout batch."""
+    """Rank complete local supports before applying the reversible readout."""
+    if any(group.basis is not None or group.projected for _, group in factors):
+        return None
     count = 1
     for _, group in factors:
-        if group.basis is not None or group.projected:
-            return None
         count *= len(group.words)
         if count > _draw_batch(n):
-            return None
+            bits, amps = _sparse_products(factors, n, top)
+            break
+    else:
+        # Keep all ties until the final readout when the product fits.
+        index = np.arange(count)
+        bits = np.zeros((count, n), np.uint8)
+        amps = np.ones(count, complex)
+        for wires, group in factors:
+            index, local = np.divmod(index, len(group.words))
+            bits[:, wires] = group.words[local]
+            amps *= group.amplitudes[local]
 
-    # Group indices are mixed-radix digits. Scatter into the original wire
-    # positions, leaving any untouched wires in |0> before the output gates.
-    index = np.arange(count)
-    bits = np.zeros((count, n), np.uint8)
-    amps = np.ones(count, complex)
-    for wires, group in factors:
-        index, local = np.divmod(index, len(group.words))
-        bits[:, wires] = group.words[local]
-        amps *= group.amplitudes[local]
     if gates:
         amps *= _apply_suffix(bits, gates, with_phase=True)
     candidates = {int.from_bytes(row, "big"): complex(amp)
