@@ -540,7 +540,7 @@ class ReadoutChart(W.QAbstractScrollArea):
             peak = max((r[k] or 0 for r in self.items for k in keys), default=0.0)
             if peak <= 0:
                 peak = 1.0
-            scale = 10 ** math.floor(math.log10(peak))
+            scale = 10 ** max(-323, math.floor(math.log10(peak)))
             self.limit = next(
                 x * scale for x in (1, 2, 3, 4, 5, 6, 8, 10, 12) if x * scale >= peak * (1 - 1e-10)
             )
@@ -605,8 +605,9 @@ class ReadoutChart(W.QAbstractScrollArea):
                 f"{k}    {v:+.5f}" for k, v in zip(("X", "Y", "Z", "ZZ"), row[:4])
             ]
         else:
-            shots = self.ui(Message("{:,} shots", row["count"]))
-            lines = [f"|{short_bits(row['bits'], 40)}⟩    ·    {shots}"]
+            lines = [f"|{short_bits(row['bits'], 40)}⟩"]
+            if row["count"] is not None:
+                lines[0] += "    ·    " + self.ui(Message("{:,} shots", row["count"]))
             if self.mode == 0:
                 if row["llm_amp"] is None and row["llm_mag"] is not None:
                     lines.append(f"{self.ui('Est. |ψ|')}    {format_flex(row['llm_mag'])}")
@@ -625,7 +626,9 @@ class ReadoutChart(W.QAbstractScrollArea):
                     ("Exact", "exact_prob"),
                 ):
                     if row[key] is not None:
-                        lines.append(f"{self.ui(label)}    {row[key]:.6%}")
+                        v = row[key]
+                        value = format_flex(v) if 0 < v < 1e-8 else f"{v:.6%}"
+                        lines.append(f"{self.ui(label)}    {value}")
         W.QToolTip.showText(event.globalPos(), "\n".join(lines), self.viewport())
 
     def leaveEvent(self, event):
@@ -718,7 +721,11 @@ class ReadoutChart(W.QAbstractScrollArea):
         elif self.result.get("magnitude_estimates"):
             legend = [("Est. |ψ|", MINT)] if mode == 0 else [("Est. P", MINT), ("Sampled", BLUE)]
         elif exact_only:
-            legend = [("Exact |ψ|", MINT)] if mode == 0 else [("Sampled", BLUE), ("Exact", LILAC)]
+            projected = self.result.get("wid_projected")
+            legend = [("Est. |ψ|" if projected else "Exact |ψ|", MINT)] if mode == 0 else [
+                ("Est. P" if projected else "Exact", LILAC)]
+            if mode == 1 and not self.result.get("top_only"):
+                legend.insert(0, ("Sampled", BLUE))
         elif self.result.get("llm_amp_map") is None:
             legend = [("Sampled", BLUE)]
         else:
@@ -792,7 +799,6 @@ class ReadoutChart(W.QAbstractScrollArea):
                 values = row[:4]
                 label = f"q{i}"
                 origin = top + height / 2
-                scale = height / 2
             else:
                 label = f"|{short_bits(row['bits'], 11)}⟩"
                 keys = (
@@ -800,13 +806,13 @@ class ReadoutChart(W.QAbstractScrollArea):
                 )
                 values = [row[k] for k in keys if row[k] is not None]
                 origin = bottom
-                scale = height / self.limit
             count = len(values)
             step = min(49, self.slot * 0.72 / count)
             bw = max(3, step * 0.82)
             for j, v in enumerate(values):
                 x = cx + (j - (count - 1) / 2) * step
-                y = origin - v * scale
+                bar_height = v * height / 2 if mode == 2 else float(v) / self.limit * height
+                y = origin - bar_height
                 color = legend[j][1]
                 if mode == 0 and (exact_only or row["llm_phase"] is not None):
                     angle = row["llm_phase" if j == 0 and not exact_only else "exact_phase"]
@@ -827,8 +833,8 @@ class ReadoutChart(W.QAbstractScrollArea):
                 grad.setColorAt(1, shade)
                 p.setPen(Qt.NoPen)
                 p.setBrush(grad)
-                if abs(v * scale) > 0.3:
-                    p.drawRoundedRect(QRectF(x - bw / 2, min(y, origin), bw, abs(v * scale)), 3, 3)
+                if abs(bar_height) > 0.3:
+                    p.drawRoundedRect(QRectF(x - bw / 2, min(y, origin), bw, abs(bar_height)), 3, 3)
             write(
                 p,
                 (cx - self.slot / 2, bottom + 5, self.slot, 21),

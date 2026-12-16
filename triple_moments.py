@@ -660,14 +660,16 @@ class EchoReadout:
                        + self.overlap.nbytes + 128 * len(moves))
         # Sampling only needs a ratio of phases. Exact amplitude queries
         # also need the phase on each predecessor and each output wire.
+        self.outputs = outputs
         if outputs is not None:
             self.suffix = suffix
-            self.outputs = outputs
             self.nbytes += 128 * len(suffix)
         self.draw_batch = (available - self.nbytes) // (16 * self.n + 1024)
 
     def amplitudes(self, bits):
         """Undo the reversible suffix for both inputs to the final mixer."""
+        if self.outputs is None:
+            raise ValueError("Echo amplitude queries require keep_phase=True")
         before = bits ^ self.flips
         phase = np.ones(len(bits), complex)
         for q, op in enumerate(self.outputs):

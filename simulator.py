@@ -146,8 +146,7 @@ class LLMQuantumSimulator:
 
         triple=True uses direct maps or coherently sums fitted Pauli rotations.
         triple_exact=True uses the specified circuit gates and streams wide sums.
-        Set
-        canonical_phase=False to compare phases across separate requests.
+        Set canonical_phase=False to compare phases across separate requests.
         """
         n = int(n_qubits) if n_qubits is not None else circuit_num_qubits(circuit)
         if not bitstrings:
@@ -155,9 +154,9 @@ class LLMQuantumSimulator:
         if triple_exact:
             if triple:
                 raise ValueError("Choose either triple or triple_exact")
-            from .triple_exact import exact_amplitudes, exact_readout
+            from .triple_exact import exact_circuit_amplitudes
             budget = int(os.environ.get("SMQ_TENSOR_MB", "5120")) << 20
-            values = exact_amplitudes(exact_readout(circuit, n, budget), bitstrings)
+            values = exact_circuit_amplitudes(circuit, n, budget, bitstrings)
             if canonical_phase:
                 reference = max(values.values(), key=abs)
                 if reference:
@@ -183,6 +182,18 @@ class LLMQuantumSimulator:
             triple=triple,
         )
         return {bstr: complex(a) for bstr, a in zip(bitstrings, amps.tolist())}
+
+    def amplitudes_for_wid(self, circuit, positions, n_qubits: int | None = None):
+        """Query Triple Exact by Wid coordinates, retaining the circuit phase."""
+        from .wid_field import address
+
+        n = int(n_qubits) if n_qubits is not None else circuit_num_qubits(circuit)
+        keys = [tuple(p) for p in positions]
+        words = [format(address(n, *key), f"0{n}b") for key in keys]
+        values = self.amplitudes_for_bitstrings(
+            circuit, words, n, canonical_phase=False, triple_exact=True
+        )
+        return {key: values[word] for key, word in zip(keys, words)}
 
     def _predict_operators(self, reg, ids, wires, angles):
         """Only the learned gate matrices are needed for amplitude queries."""
@@ -560,6 +571,25 @@ class LLMQuantumSimulator:
             triple_coherent=triple_coherent,
             triple_sweeps=triple_sweeps,
         )
+
+    @staticmethod
+    def wid_step(register: int, *, on_raw=None, progress=None):
+        """Jump once and read stored fields. An empty endpoint returns (integer, None)."""
+        from .wid_register import read_position
+        return read_position(register, on_raw=on_raw, progress=progress)
+
+    @staticmethod
+    def execute_wid(register: int, *, workspace_mib=None, progress_cb=None, sample_progress_cb=None,
+                    gate_cb=None, counts_cb=None) -> int:
+        """Run the separate Wid reference with an independent address step.
+
+        The returned integer retains the input and the completed readout.
+        wid_register.read_run recovers it without sampling again.
+        """
+        from .wid_register import execute_run
+        return execute_run(register, workspace_mib=workspace_mib, progress_cb=progress_cb,
+                           sample_progress_cb=sample_progress_cb,
+                           gate_cb=gate_cb, counts_cb=counts_cb)
 
     def execute_qasm(
         self,

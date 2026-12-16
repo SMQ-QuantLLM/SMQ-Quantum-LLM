@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections import Counter
 from functools import lru_cache
 from itertools import islice
+import math
 import os
+import random
 import warnings
 
 import numpy as np
@@ -20,8 +22,10 @@ from .evaluation import _counts_from_bits
 from .gates import count_gate_ops, gate_1q, gate_2q, iter_gate_ops
 from .qasm import _LazyInstructions
 from .tensor_register import TensorBudgetExceeded
+from .triple_frontier import frontier_readout
 from .triple_moments import echo_readout
-from .vertex_field import VertexField, _SlicedSweep, _Sweep, _TooWide
+from .vertex_field import VertexField, _SlicedSweep, _Sweep, _TooWide, _min_degree
+from .wid_field import address, shared_amplitudes
 
 _BASIS = np.eye(2, dtype=complex)
 _FREE = np.ones((1, 2), complex)
@@ -149,10 +153,65 @@ class _ControlledReadout:
         return bits
 
 
+def _refine_order(field, available):
+    """Try to keep a wide multi-input gate schedule in one sweep.
+
+    Score sign insertions using bit sets alone. The local random generator
+    changes only planning order, never the circuit or the sampling RNG.
+    """
+    count = field.size
+    width = (available // 96).bit_length() - 1
+    if width < 2:
+        return None
+    labels = np.random.default_rng(1).permutation(count).tolist()
+    inverse = np.argsort(labels).tolist()
+    scopes = [s for s, _ in field.fields]
+    initial = _min_degree([tuple(labels[i] for i in s) for s in scopes],
+                          count, width + 2, fill=True)
+    if not initial:
+        return None
+    graph = [0] * count
+    for scope in scopes:
+        mask = sum(1 << v for v in scope)
+        for v in scope:
+            graph[v] |= mask
+
+    def cost(order):
+        links = graph.copy()
+        work = 0
+        for v in order:
+            remaining = neighbors = links[v] ^ (1 << v)
+            work += 1 << neighbors.bit_count()
+            while remaining:
+                bit = remaining & -remaining
+                j = bit.bit_length() - 1
+                links[j] = (links[j] ^ (1 << v)) | neighbors
+                remaining -= bit
+        return work
+
+    best = [inverse[i] for i in initial]
+    lowest = cost(best)
+    rng = random.Random(15)
+    # Bound planning effort independently of the number of assignments.
+    rounds = min(4000, 1_500_000 // count)
+    for _ in range(4):
+        order, current = best, lowest
+        for step in range(rounds):
+            trial = order.copy()
+            trial.insert(rng.randrange(count), trial.pop(rng.randrange(count)))
+            price = cost(trial)
+            temperature = .09 * (1 - step / rounds)**2 + .00003
+            if price < current or price < current * (1 - math.log1p(-rng.random()) * temperature):
+                order, current = trial, price
+            if price < lowest:
+                best, lowest = trial, price
+    return best
+
+
 class _GateReadout:
     """Activate the prefix in one reusable sign schedule, slicing as needed."""
 
-    def __init__(self, field, available, slice_progress=None):
+    def __init__(self, field, available, *, sliced=False, slice_progress=None):
         self.n = n = field.n
         self.outputs = field.outputs
         self.rotations = field.rotations
@@ -193,27 +252,54 @@ class _GateReadout:
         self.flips = [q for q, r in enumerate(self.rotations)
                       if np.count_nonzero(r) == 2 and r[0, 0] == 0]
         self.sweep = None
+        self._saved = None
+        self._sampled = None
         self.draw_batch = available // (32 * n + 512)
         if not self.mixers and all(not old or perm is not None
                                    for _, _, _, old, _, _, perm in self.steps):
             return
         order = field.retired + field.outputs
-        try:
+        if not sliced:
             self.sweep = _Sweep(field.size, constants, probes, order, available)
-        except _TooWide:
-            self.sweep = _SlicedSweep(field.size, constants, probes, order, available, 1,
-                                      basis_probes=True, progress=slice_progress)
+        else:
+            refined = _refine_order(field, available)
+            if refined:
+                try:
+                    self.sweep = _Sweep(field.size, constants, probes, order, available, refined)
+                except _TooWide:
+                    pass
+            if self.sweep is None:
+                self.sweep = _SlicedSweep(field.size, constants, probes, order, available, 1,
+                                          basis_probes=True, progress=slice_progress)
         self.draw_batch = min(self.draw_batch, self.sweep.batch)
+        # A batch sharing a Wid residue can use a single open-output sum.
+        # The active reader and its static tables still own their workspace.
+        self._wid_field = field
+        inner = getattr(self.sweep, "inner", self.sweep)
+        self._wid_space = available - getattr(inner, "static_bytes", 0)
+
+    @staticmethod
+    def _absolute_scale(reader, scale):
+        # The incremental log norm has accumulated differences from previous
+        # queries. Sum the current factors in the same order as a fresh read.
+        if isinstance(reader.sweep, _Sweep):
+            scale.fill(reader.sweep.offset)
+            for i in sorted(reader.scales):
+                scale += reader.scales[i]
+        return scale
 
     @staticmethod
     def _probabilities(reader, changes, alternatives):
         # Sum every slice coherently for each candidate. The common scale
         # cancels only after the complete complex amplitudes are available.
         logs = []
+        capture = getattr(reader, "final_pair", None)
         for trial in alternatives:
             changes.update(trial)
             scale, z = reader.update(changes.items())
             changes.clear()
+            if capture is not None:
+                capture.append((_GateReadout._absolute_scale(reader, scale.copy()), z))
             with np.errstate(divide="ignore"):
                 logs.append(scale + np.log(abs(z)))
         logs = np.stack(logs, axis=1)
@@ -231,6 +317,20 @@ class _GateReadout:
     def amplitudes(self, bits):
         if self.sweep is None:
             return self._reversible_amplitudes(bits)
+        if self._saved is not None and len(bits) == 1:
+            reader, pending = self._saved
+            # The final draw already activated the circuit. Only update
+            # changed endpoint probes, retaining all shared partial sums.
+            for q, sign in enumerate(self.outputs):
+                row = self.rotations[q, bits[:, q]]
+                if not np.array_equal(reader.data[self.sweep.base + sign], row):
+                    pending[sign] = row
+                else:
+                    pending.pop(sign, None)
+            scale, phase = reader.update(pending.items())
+            pending.clear()
+            return phase * np.exp(self._absolute_scale(reader, scale))
+        self._saved = None
         # Evaluate the complete ket with just the requested outputs pinned.
         # Every intermediate probe is free, including previously drawn bits.
         probes = {}
@@ -277,6 +377,7 @@ class _GateReadout:
 
     def draw(self, count, rng):
         bits = (rng.random((count, self.n)) >= _p0(self.initial)).astype(np.uint8)
+        self._saved = None
         pending = {}
         if self.sweep is not None:
             reader = self.sweep.reader(count)
@@ -314,9 +415,27 @@ class _GateReadout:
         for q in self.mixers:
             sign = self.outputs[q]
             r = self.rotations[q]
+            if self._sampled is not None and q == self.mixers[-1]:
+                reader.final_pair = []
             bits[:, q] = self._draw_gate(reader, pending, ({sign: row[None]} for row in r), rng)
             pending[sign] = r[bits[:, q]]
+        if self.mixers and self._sampled is not None:
+            # The final conditional already contains both absolute amplitudes.
+            # Monomial readouts affect phase even when the draw is deterministic.
+            values = np.empty(count, complex)
+            for bit, (scale, z) in enumerate(reader.final_pair):
+                take = bits[:, self.mixers[-1]] == bit
+                values[take] = z[take] * np.exp(scale[take])
+            for q, op in enumerate(self.rotations):
+                if q not in self.mixers:
+                    x = bits[:, q]
+                    values *= op[x ^ int(q in self.flips), x]
         bits[:, self.flips] ^= 1
+        if self.mixers and self._sampled is not None:
+            for word, value in zip(bits + 48, values):
+                self._sampled[word.tobytes().decode("ascii")] = complex(value)
+        if count == 1 and isinstance(self.sweep, _Sweep):
+            self._saved = reader, pending
         return bits
 
 
@@ -410,7 +529,7 @@ class _StreamedGates:
         return np.fromiter(((word >> q) & 1 for q in range(self.n)), np.uint8)[None]
 
 
-def exact_readout(circuit, n, budget, progress_cb=None, gate_cb=None, slice_progress=None):
+def _prepare(circuit, n, budget, progress_cb, gate_cb, slice_progress):
     # The QASM parser records terminal measurements separately. Native
     # circuits can also include resets and classical conditions.
     instructions = circuit.instructions
@@ -432,12 +551,65 @@ def exact_readout(circuit, n, budget, progress_cb=None, gate_cb=None, slice_prog
     except TensorBudgetExceeded:
         return _StreamedGates(circuit, n, slice_progress)
     available = budget - field.nbytes
-    return (echo_readout(field, available, keep_phase=True) or _controlled(field, available)
-            or _GateReadout(field, available, slice_progress))
+    short = echo_readout(field, available, keep_phase=True) or _controlled(field, available)
+    return short if short is not None else field
+
+
+def _readout(prepared, budget, slice_progress):
+    if not isinstance(prepared, VertexField):
+        return prepared
+    field = prepared
+    available = budget - field.nbytes
+    # Equal phase neighborhoods can replace a binary table by counts
+    # even when the original table would fit in memory.
+    frontier = None
+    if not field.retired:
+        frontier = frontier_readout(field, available, slice_progress)
+        if frontier and any(region.classes is not None for region in frontier.components):
+            return frontier
+    try:
+        return _GateReadout(field, available)
+    except _TooWide:
+        pass
+    # Pin known outputs before resorting to a global set of streamed signs.
+    if field.retired:
+        frontier = frontier_readout(field, available, slice_progress)
+    return frontier or _GateReadout(field, available, sliced=True, slice_progress=slice_progress)
+
+
+def exact_readout(circuit, n, budget, progress_cb=None, gate_cb=None, slice_progress=None):
+    prepared = _prepare(circuit, n, budget, progress_cb, gate_cb, slice_progress)
+    return _readout(prepared, budget, slice_progress)
+
+
+def exact_circuit_amplitudes(circuit, n, budget, words):
+    """Try the known outputs before planning a general-purpose sampling sweep."""
+    if not len(words):
+        return {}
+    prepared = _prepare(circuit, n, budget, None, None, None)
+    if isinstance(prepared, VertexField) and len(words) > 1:
+        block = shared_amplitudes(prepared, words, budget - prepared.nbytes, sliced=False)
+        if block is not None:
+            return block
+        return _evaluate_words(_readout(prepared, budget, None), words)
+    return exact_amplitudes(_readout(prepared, budget, None), words)
 
 
 def exact_amplitudes(plan, words):
     """Absolute amplitudes in circuit phase convention, with qubit zero first."""
+    sampled = getattr(plan, "_sampled", None)
+    if sampled and all(w in sampled for w in words):
+        return {w: sampled[w] for w in words}
+    field = getattr(plan, "_wid_field", None)
+    if field is not None and len(words) and plan._saved is None:
+        shared = shared_amplitudes(field, words, plan._wid_space,
+                                   sliced=isinstance(plan.sweep, _SlicedSweep))
+        if shared is not None:
+            return shared
+    return _evaluate_words(plan, words)
+
+
+def _evaluate_words(plan, words):
     result = {}
     batch = min(1024, plan.draw_batch)
     for start in range(0, len(words), batch):
@@ -452,6 +624,14 @@ def exact_amplitudes(plan, words):
     return result
 
 
+def exact_wid_amplitudes(plan, positions):
+    """Absolute complex amplitudes keyed by (octave, side, step)."""
+    keys = [tuple(p) for p in positions]
+    words = [format(address(plan.n, *key), f"0{plan.n}b") for key in keys]
+    values = exact_amplitudes(plan, words)
+    return {key: values[word] for key, word in zip(keys, words)}
+
+
 def exact_counts(circuit, n, shots, seed, *, temperature=1., progress_cb=None,
                  gate_cb=None, sample_progress_cb=None, slice_progress=None, return_plan=False):
     if temperature != 1.:
@@ -460,6 +640,8 @@ def exact_counts(circuit, n, shots, seed, *, temperature=1., progress_cb=None,
     if n < 1 or shots < 1:
         raise ValueError("Exact Triple sampling requires at least one wire and one shot")
     plan = exact_readout(circuit, n, budget, progress_cb, gate_cb, slice_progress)
+    if return_plan and isinstance(plan, _GateReadout):
+        plan._sampled = {}
     rng = np.random.default_rng(int(seed) % (1 << 64))
     batch = min(1024, plan.draw_batch)
     counts = Counter()

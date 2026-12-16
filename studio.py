@@ -423,6 +423,15 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.neural_amps.hide()
         bottom.addWidget(self.neural_amps, 1)
         self.neural_amps.setToolTip(SAMPLING_TIP)
+        self.wid_top = Switch("Top states only")
+        self.wid_top.setChecked(True)
+        self.wid_top.setToolTip(SAMPLING_TIP)
+        self.wid_top.toggled.connect(lambda: self._sampling_changed(self.sampling.currentIndex()))
+        self.wid_top.hide()
+        bottom.addWidget(self.wid_top, 1)
+        self.wid_copy = button("Copy register", "copy", self._copy_wid)
+        self.wid_copy.hide()
+        bottom.addWidget(self.wid_copy)
         self.settings_info = glyph("info", DIM, 16)
         self.compare_tip = "Exact amplitudes up to 12 qubits. Exact probabilities up to 20. Larger runs skip comparison."
         self.settings_info.setToolTip(self.compare_tip)
@@ -442,11 +451,32 @@ class Studio(W.QMainWindow, _StudioJobs):
     def _projection_visibility(self):
         self.one_shot.setVisible(not self.neural_amps.isHidden() and self.neural_amps.isChecked())
 
+    def _copy_wid(self):
+        if self._wid_value is not None:
+            W.QApplication.clipboard().setText(self._wid_hex())
+            self._status("Copied Wid register as hexadecimal")
+
     def _sampling_changed(self, index):
         mode = tuple(SAMPLING_MODES.values())[index]
         triple = mode is not None
+        wid = mode == "wid"
         self.compare.setVisible(not triple)
-        self.neural_amps.setVisible(triple and mode != "exact")
+        self.neural_amps.setVisible(triple and not wid and mode != "exact")
+        self.wid_copy.setVisible(wid)
+        self.wid_top.setVisible(wid)
+        for field in (self.fields[0], self.fields[3]):
+            field.setEnabled(not self.busy and not (wid and self.wid_top.isChecked()))
+        self.wid_copy.setEnabled(self._wid_value is not None and not self.busy)
+        if not self.busy:
+            self.run_button.setEnabled(wid or self.sim is not None)
+        temp = self.fields[2]
+        if wid and not temp.isReadOnly():
+            self._wid_temp = temp.text()
+            temp.setReadOnly(True)
+            temp.setText("1.0")
+        elif not wid and temp.isReadOnly():
+            temp.setReadOnly(False)
+            temp.setText(self._wid_temp)
         self._projection_visibility()
         self.ui.bind(self.settings_info.setToolTip, SAMPLING_TIP if triple else self.compare_tip)
         self._mark_previous()
@@ -783,8 +813,16 @@ class Studio(W.QMainWindow, _StudioJobs):
     def _preview(self):
         if self.preview_running:
             return
-        self.preview_running = True
         text = self.editor.toPlainText()
+        if text.lstrip().startswith(("0x", "0X")):
+            self.preview_requested = False
+            self.ui.bind(self.syntax.setText, "Wid register · Hexadecimal")
+            self.ui.bind(self.syntax.setToolTip, "Read this integer with Wid Step.")
+            self.ui.bind(self.circuit_stats.setText, "")
+            self.ui.bind(self.circuit_stats.setToolTip, "")
+            self.diagram.display(0, [], "Read this integer with Wid Step.")
+            return
+        self.preview_running = True
         revision = self.revision
         events = self.q
 
@@ -1018,13 +1056,16 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.compare.isChecked(),
             self.neural_amps.isChecked(),
             self.one_shot.isChecked(),
+            self.wid_top.isChecked(),
             *(x.text() for x in self.fields),
         )
 
     def _mark_previous(self):
         if self.last:
             changed = self._snapshot() != self.last_revision
-            self.ui.bind(self.run_label.setText, "Previous run" if changed else Message("{:,} shots", self.last["shots"]))
+            label = (Message("{:,} ranked states", len(self.last["exact_amp_map"]))
+                     if self.last.get("top_only") else Message("{:,} shots", self.last["shots"]))
+            self.ui.bind(self.run_label.setText, "Previous run" if changed else label)
             self.run_label.setStyleSheet(f"color:{GOLD if changed else SUB}")
             self.ui.bind(self.run_label.setToolTip,
                 "The circuit, settings or model changed. Run again to refresh results."
@@ -1047,11 +1088,17 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.compare,
             self.neural_amps,
             self.one_shot,
+            self.wid_top,
             *self.fields,
         ):
             widget.setEnabled(not kind)
         self.editor.setReadOnly(bool(kind))
-        self.run_button.setEnabled(not kind and self.sim is not None)
+        mode = tuple(SAMPLING_MODES.values())[self.sampling.currentIndex()]
+        if mode == "wid" and self.wid_top.isChecked():
+            self.fields[0].setEnabled(False)
+            self.fields[3].setEnabled(False)
+        self.run_button.setEnabled(not kind and (self.sim is not None or mode == "wid"))
+        self.wid_copy.setEnabled(not kind and self._wid_value is not None)
         self.ui.bind(self.run_button.setText,
             {"running": " Running…", "training": " Training…", "loading": " Loading…"}.get(
                 kind, " Run circuit"
@@ -1068,10 +1115,21 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.run_button.setEnabled(False)
             self._status("Stopping complex sum…", BLUE)
             return
-        if self.busy or self.sim is None:
+        order = tuple(SAMPLING_MODES.values())[self.sampling.currentIndex()]
+        wid = order == "wid"
+        if self.busy or (self.sim is None and not wid):
+            return
+        text = self.editor.toPlainText()
+        if order == "wid" and text.lstrip().startswith(("0x", "0X")):
+            self.running_revision = self._snapshot()
+            self._busy("running", "Reading Wid register…")
+            self._start_execution(text, None, None, None, None, None, None, False, triple_moments=order)
             return
         values = []
         for field, cast in zip(self.fields, (int, int, float, int)):
+            if wid and self.wid_top.isChecked() and field in (self.fields[0], self.fields[3]):
+                values.append(0)
+                continue
             try:
                 value = cast(field.text())
                 if cast is float and not math.isfinite(value):
@@ -1090,11 +1148,10 @@ class Studio(W.QMainWindow, _StudioJobs):
                 field.selectAll()
                 return
         shots, top, temp, seed = values
-        order = tuple(SAMPLING_MODES.values())[self.sampling.currentIndex()]
         self.running_revision = self._snapshot()
-        self._busy("running", "Preparing circuit…")
+        self._busy("running", "Computing Wid Step…" if order == "wid" else "Preparing circuit…")
         self._start_execution(
-            self.editor.toPlainText(),
+            text,
             self.sim,
             self.ck,
             shots,
@@ -1103,8 +1160,8 @@ class Studio(W.QMainWindow, _StudioJobs):
             max(1, top),
             self.compare.isChecked() and order is None,
             triple_moments=order,
-            neural_amplitudes=self.neural_amps.isChecked(),
-            one_shot=self.one_shot.isChecked(),
+            neural_amplitudes=not wid and self.neural_amps.isChecked(),
+            one_shot=not wid and self.one_shot.isChecked(),
         )
 
     def _progress(self, payload, sampling=False):
@@ -1182,7 +1239,24 @@ class Studio(W.QMainWindow, _StudioJobs):
                     self._status(value, BLUE)
                     self.ui.bind(self.activity.setText,
                                  Message("{} elapsed", format_duration(time.perf_counter() - self.started)))
+            elif kind == "wid_position":
+                self._wid_value, self._wid_width, summary, note = value
+                self._busy("", summary)
+                self.last = None
+                self._rows = {}
+                self.table.setRowCount(0)
+                self.details.hide()
+                self.metrics.hide()
+                self.chart.display(None, self.mode)
+                self.ui.bind(self.run_label.setText, summary)
+                self.ui.bind(self.run_label.setToolTip, "Copy register")
+                self.run_label.setStyleSheet(f"color:{SUB}")
+                self.ui.bind(self.warning.setText, note)
+                self.warning.show()
             elif kind == "result":
+                if "wid_register" in value:
+                    self._wid_value = value["wid_register"]
+                    self._wid_width = (self._wid_value.bit_length() + 7) & ~7
                 self._busy("", "Run complete")
                 self._show_result(value)
 
@@ -1209,7 +1283,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         summary.extend(
             [
                 f"{res['tvd']:.5g}" if res["tvd"] is not None else "—",
-                f"{len(res['counts']):,}",
+                f"{len(rows) if res.get('top_only') else len(res['counts']):,}",
                 f"{ms:.1f} ms" if ms < 1000 else format_duration(ms / 1000),
             ]
         )
@@ -1283,10 +1357,14 @@ class Studio(W.QMainWindow, _StudioJobs):
             self._status("Complex sum in progress", BLUE)
         elif res.get("amplitude_stopped"):
             self._status("Complex sum stopped", GOLD)
+        elif res.get("top_only"):
+            self._status(Message("{:,} qubits · {:,} ranked states · {:.1f} ms", res["n"], len(rows), ms))
+        elif res.get("triple_moments") == "wid":
+            self._status(Message("{:,} qubits · {:,} stored shots · {:.1f} ms", res["n"], res["shots"], ms))
         else:
             self._status(Message("Run complete   ·   {:,} qubits   ·   {:,} gates   ·   {:,} shots",
                                  res["n"], res["gates"], res["shots"]))
-        device = "CPU" if res.get("triple_moments") == "exact" else self.sim.device.upper()
+        device = "CPU" if res.get("triple_moments") in ("exact", "wid") else self.sim.device.upper()
         self.ui.bind(self.activity.setText, f"{ms:.1f} ms   ·   {device}")
 
     def _table_text(self):
@@ -1294,6 +1372,8 @@ class Studio(W.QMainWindow, _StudioJobs):
         labels = {"llm_amp": "Neural ψ (estimate)"} if neural else {}
         if self.last and self.last.get("magnitude_estimates"):
             labels.update(llm_mag="Est. |ψ|", llm_prob="Est. P")
+        if self.last and self.last.get("wid_projected"):
+            labels.update(self._projected_titles)
         titles = [self.ui(labels.get(key, title)) for key, title, _ in COLUMNS]
         self.table.setHorizontalHeaderLabels(titles)
         hint = self.ui("Double-click for state details")
@@ -1311,6 +1391,8 @@ class Studio(W.QMainWindow, _StudioJobs):
         widths = []
         for i, (key, _, width) in enumerate(COLUMNS):
             hide = i >= 7 and not full
+            if self.last.get("top_only") and key in ("count", "sampled_p"):
+                hide = True
             if key.startswith("llm_") and self.last["llm_amp_map"] is None:
                 hide = not (self.last.get("magnitude_estimates") and key in ("llm_prob", "llm_mag"))
             if key.startswith("exact"):
@@ -1375,6 +1457,8 @@ class Studio(W.QMainWindow, _StudioJobs):
         value.setCursorPosition(0)
         box.addWidget(value)
         for key, name, _ in COLUMNS[1:]:
+            if self.last.get("wid_projected"):
+                name = self._projected_titles.get(key, name)
             v = r[key]
             if v is None:
                 continue

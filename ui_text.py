@@ -4,6 +4,9 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Exact sampling uses circuit gates at temperature 1 and shows amplitudes for the top states. "
+    "Wid Step keeps up to 16 states per connected group. Pruning makes the results approximate. "
+    "Top states only stores up to 16 leading amplitudes without generating shots. "
+    "Paste a completed 0x register to display its stored results. "
     "Wide sums stream and can take exponential time. "
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
     "One-pass projection can approximate interactions when the sum needs multiple passes. "
@@ -56,6 +59,31 @@ ZH_CN = {
     "Triple approx. · Order 4": "Triple 近似采样 · 四阶",
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     "Triple · Sign sampling": "Triple · 符号采样",
+    "Wid Step": "Wid 步进",
+    "Top states only": "仅显示概率最高的态",
+    "Wid Step · Highest probabilities · No shots": "Wid 步进 · 概率最高的态 · 未采样",
+    "{:,} ranked states": "按概率排序的 {:,} 个态",
+    "{:,} qubits · {:,} ranked states · {:.1f} ms": "{:,} 个量子比特 · 按概率排序的 {:,} 个态 · {:.1f} 毫秒",
+    "Born probabilities": "玻恩概率",
+    "Copy register": "复制寄存器",
+    "Copied Wid register as hexadecimal": "已将 Wid 寄存器复制为十六进制数",
+    "Reading Wid register…": "正在读取 Wid 寄存器…",
+    "Computing Wid Step…": "正在计算 Wid 步进…",
+    "Wid Step · Approximate · Normalized after pruning to 16 states per group":
+        "Wid 步进 · 近似结果 · 每组仅保留 16 个态后重新归一化",
+    "Estimated amplitude": "估算振幅",
+    "Estimated phase": "估算相位",
+    "Estimated probabilities": "估算概率",
+    "Wid register · Hexadecimal": "Wid 寄存器 · 十六进制",
+    "Read this integer with Wid Step.": "使用 Wid 步进读取此整数。",
+    "Wid endpoint · {:,} bits · {}": "Wid 端点 · {:,} 位 · {}",
+    "Wid · Virtual tick 2^{:,} − 1 · {}": "Wid · 虚拟时刻 2^{:,} − 1 · {}",
+    "No shots or amplitudes are stored at this position.":
+        "此位置未存储测量结果或振幅。",
+    "Wid Step · Stored shots and amplitudes": "Wid 步进 · 已存储的测量结果和振幅",
+    "{:,} qubits · {:,} stored shots · {:.1f} ms": "{:,} 个量子比特 · 已存储 {:,} 次测量 · {:.1f} 毫秒",
+    "▶ Run Wid Step": "▶ 运行 Wid 步进",
+    "Wid Step failed. {}": "Wid 步进失败。{}",
     "Triple · Exact sampling": "Triple · 精确采样",
     "Triple · Exact Born sampling from circuit gates": "Triple · 根据电路门按玻恩规则精确采样",
     "Triple exact · Current sum · Pass {:,} of 2^{}": "Triple 精确采样 · 当前求和 · 第 {:,} 遍，共 2^{} 遍",
@@ -67,7 +95,11 @@ ZH_CN = {
         "采样 · 已投影 {:,} 个交叉点 · 已拟合 {:,} 对 CZ 门 · 保真度未知",
     "Sign sampling unavailable · Using local moments": "符号采样不可用 · 使用局部矩",
     SAMPLING_TIP: (
-        "精确采样使用电路门，温度须为 1，显示采样次数最多的基态的振幅。大规模求和采用流式处理，耗时可能呈指数增长。"
+        "精确采样使用电路门，温度须为 1，显示采样次数最多的基态的振幅。"
+        "Wid 步进为每个连通组最多保留 16 个态。发生截断时结果为近似值。"
+        "“仅显示概率最高的态”直接保存最多 16 个振幅，不进行采样。"
+        "粘贴已完成的 0x 寄存器即可显示已存储的结果。"
+        "大规模求和采用流式处理，耗时可能呈指数增长。"
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
         "若完整求和需要多次计算，单次投影会近似处理部分相互作用，精度可能较低。"
         "关闭此选项可流式计算完整的和，并预览临时的 |ψ| 估算值。"
@@ -277,6 +309,7 @@ ZH_CN = {
         "Triple 旋转重组 · 额外舍入误差 ≤ {:.3g}",
     "Computing Triple amplitudes for displayed states …": "正在使用 Triple 计算所显示量子态的振幅…",
     "Amplitudes unavailable": "无法获得振幅",
+    "Amplitudes unavailable. {}": "无法获得振幅。{}",
     "Enable neural amplitude estimates to stream the complex sum.":
         "启用神经网络振幅估算，以流式方式进行复数求和。",
     "Absolute amplitudes": "绝对振幅",

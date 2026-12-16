@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import colorsys
 import csv
+from decimal import Decimal
 import math
 import queue
 import threading
@@ -182,7 +183,6 @@ measure q -> c;
 
 def format_flex(v: float) -> str:
     """Fixed-point normally; scientific when %.4f would round a nonzero to zero."""
-    v = float(v)
     if v != 0.0 and abs(v) < 5e-5:
         return f"{v:.2e}"
     return f"{v:.4f}"
@@ -224,6 +224,7 @@ SAMPLING_MODES = {
     "Triple approx. · Order 5": 5,
     "Triple · Sign sampling": "signs",
     "Triple · Exact sampling": "exact",
+    "Wid Step": "wid",
 }
 
 
@@ -253,6 +254,50 @@ class _StudioJobs:
 
     Worker threads post data to self.q. Only the GUI event loop touches widgets.
     """
+
+    _wid_value = None
+    _wid_width = 0
+    _projected_titles = {"exact_amp": "Estimated amplitude", "exact_mag": "Est. |ψ|",
+                         "exact_phase": "Estimated phase", "exact_prob": "Est. P"}
+
+    def _wid_hex(self):
+        return f"0x{self._wid_value:0{self._wid_width // 4}x}"
+
+    def _raw_wid(self, value, oracle):
+        width = oracle.input_bits if oracle else (value.bit_length() + 7) & ~7
+        preview = hex(value) if width <= 96 else f"0x{value >> (width - 32):08x}…{value & 0xffffffff:08x}"
+        summary = Message("Wid endpoint · {:,} bits · {}", width, preview)
+        note = "No shots or amplitudes are stored at this position."
+        if oracle:
+            summary = Message("Wid · Virtual tick 2^{:,} − 1 · {}", oracle.clock_bits, preview)
+        self.q.put(("wid_position", (value, width, summary, note)))
+
+    def _read_wid(self, text, shots, seed, top):
+        """Jump a submitted request or reopen the stored readout."""
+        from .wid_register import encode_run
+
+        started = time.perf_counter()
+        if text.lstrip().startswith(("0x", "0X")):
+            source = int(text.strip(), 16)
+        else:
+            source = encode_run(text, shots, seed, top, top_only=shots == 0)
+        value, result = LLMQuantumSimulator.wid_step(source, on_raw=self._raw_wid)
+        if result is None:
+            return
+        note = ("Wid Step · Highest probabilities · No shots" if result.top_only
+                else "Wid Step · Stored shots and amplitudes")
+        if result.projected:
+            note = "Wid Step · Approximate · Normalized after pruning to 16 states per group"
+        self.q.put(("result", dict(
+            n=len(next(iter(result.amplitudes))), gates=0, shots=len(result.shots), top=result.top,
+            counts=result.counts, exact_amp_map=result.amplitudes, wid_register=value,
+            triple_moments="wid", neural_amplitudes=False,
+            top_only=result.top_only,
+            sampling_note=note, wid_projected=result.projected,
+            obs=None, llm_amp_map=None, llm_probs=None, exact_amps=None, exact_probs=None,
+            tvd=None, fidelity=None, amp_fidelity=None, compare_note=None, warn=None,
+            elapsed_ms=(time.perf_counter() - started) * 1000.0,
+        )))
 
     def _new_model(self, device):
         if device == "cuda" and not torch.cuda.is_available():
@@ -388,18 +433,11 @@ class _StudioJobs:
         def work() -> None:
             sampling = False
             try:
+                if triple_moments == "wid":
+                    self._read_wid(qasm, shots, seed, top)
+                    return
                 t0 = time.perf_counter()
                 self.q.put(("status", "Parsing OpenQASM 2.0 ..."))
-                qc, n = circuit_from_qasm(qasm)
-                n_gates = int(
-                    getattr(qc, "primitive_count", 0)
-                    or count_gate_ops(qc)
-                )
-                ta = (ck or {}).get("train_args", {})
-                warn = None
-                if n > ta.get("max_qubits", n) or n_gates > ta.get("max_gates", n_gates):
-                    warn = Message("outside trained range ({}q, {}g)", ta.get("max_qubits"), ta.get("max_gates"))
-
                 current_gate = [""]
                 last_gate = [0.0]
                 evolve_t0 = [time.perf_counter()]
@@ -418,44 +456,60 @@ class _StudioJobs:
                     self.q.put(("sample_progress", (int(done), int(total))))
 
                 evolve_t0[0] = time.perf_counter()
+                qc, n = circuit_from_qasm(qasm)
+                n_gates = int(
+                    getattr(qc, "primitive_count", 0)
+                    or count_gate_ops(qc)
+                )
+                ta = (ck or {}).get("train_args", {})
+                warn = None
+                if n > ta.get("max_qubits", n) or n_gates > ta.get("max_gates", n_gates):
+                    warn = Message("outside trained range ({}q, {}g)", ta.get("max_qubits"), ta.get("max_gates"))
                 self.q.put(("progress", (0, max(1, n_gates), "", evolve_t0[0])))
 
                 if triple_moments == "exact":
-                    from .triple_exact import exact_amplitudes, exact_counts
                     sampling = True
                     last_pass = [0.]
+                    res = None
 
                     def slice_progress(index, cut_bits):
                         if stop.is_set():
                             raise InterruptedError
                         now = time.perf_counter()
                         if now - last_pass[0] >= .2:
-                            self.q.put(("exact_progress" if sampling else "sign_progress", Message(
-                                "Triple exact · Current sum · Pass {:,} of 2^{}", index, cut_bits)))
+                            label = "Triple exact · Current sum · Pass {:,} of 2^{}"
+                            self.q.put(("exact_progress" if sampling else "sign_progress",
+                                        Message(label, index, cut_bits)))
                             last_pass[0] = now
 
+                    def counts_ready(width, gates, counts):
+                        nonlocal sampling, res
+                        sampling = False
+                        note = "Triple · Exact Born sampling from circuit gates"
+                        res = dict(
+                            n=width, gates=gates, shots=shots, counts=counts, top=top, warn=None,
+                            triple_moments=triple_moments, neural_amplitudes=False, sampling_note=note,
+                            obs=None, llm_amp_map=None, llm_probs=None, exact_amps=None, exact_probs=None,
+                            tvd=None, fidelity=None, amp_fidelity=None, compare_note=None,
+                            elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+                        if last_pass[0]:
+                            self.q.put(("amplitude_preview", res.copy()))
+
+                    callbacks = dict(gate_cb=_gate, progress_cb=_prog, sample_progress_cb=_sample_prog)
                     try:
-                        counts, plan = exact_counts(
-                            qc, n, shots, seed, temperature=temp, gate_cb=_gate, progress_cb=_prog,
-                            sample_progress_cb=_sample_prog, slice_progress=slice_progress, return_plan=True)
-                    except InterruptedError:
-                        self.q.put(("exact_stopped", None))
-                        return
-                    sampling = False
-                    res = dict(
-                        n=n, gates=n_gates, shots=shots, counts=counts, top=top, warn=None,
-                        triple_moments="exact", neural_amplitudes=False,
-                        sampling_note="Triple · Exact Born sampling from circuit gates",
-                        obs=None, llm_amp_map=None, llm_probs=None, exact_amps=None, exact_probs=None,
-                        tvd=None, fidelity=None, amp_fidelity=None, compare_note=None,
-                        elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-                    if last_pass[0]:
-                        self.q.put(("amplitude_preview", res.copy()))
-                    try:
+                        from .triple_exact import exact_amplitudes, exact_counts
+                        counts, plan = exact_counts(qc, n, shots, seed, temperature=temp,
+                                                    return_plan=True, slice_progress=slice_progress, **callbacks)
+                        counts_ready(n, n_gates, counts)
                         res["exact_amp_map"] = exact_amplitudes(plan, list(counts)[:top])
                     except InterruptedError:
+                        if sampling:
+                            self.q.put(("exact_stopped", None))
+                            return
                         res["amplitude_stopped"] = True
                     except FloatingPointError as exc:
+                        if sampling:
+                            raise
                         res["warn"] = Message("Amplitudes unavailable. {}", str(exc))
                     res["elapsed_ms"] = (time.perf_counter() - t0) * 1000.0
                     self.q.put(("result", res))
@@ -780,6 +834,9 @@ class _StudioJobs:
                 })
                 self.q.put(("result", res))
             except Exception as e:
+                if triple_moments == "wid" and isinstance(e, (ValueError, FloatingPointError)):
+                    self.q.put(("error", Message("Wid Step failed. {}", e)))
+                    return
                 if sampling and isinstance(e, ValueError) and triple_moments is not None:
                     self.q.put(("error", Message("Triple sampling failed. {}", e)))
                     return
@@ -790,7 +847,7 @@ class _StudioJobs:
                     )
                 )
             finally:
-                if torch.cuda.is_available():
+                if triple_moments != "wid" and torch.cuda.is_available():
                     try:
                         torch.cuda.empty_cache()
                     except Exception:
@@ -810,7 +867,7 @@ class _StudioJobs:
 
         # Combine top sampled outcomes and top exact/LLM outcomes if n <= 12
         seen: list[str] = []
-        for b in counts:
+        for b in (res["exact_amp_map"] if res.get("top_only") else counts):
             seen.append(b)
             if len(seen) >= res["top"]:
                 break
@@ -839,12 +896,14 @@ class _StudioJobs:
             ephase = (math.atan2(eamp.imag, eamp.real) if (eamp is not None and emag > 0) else 0.0) if eamp is not None else None
             eprob = float(exact_probs[idx]) if (exact_probs is not None and idx >= 0) else None
             if eamp is not None and eprob is None:
-                eprob = emag * emag
+                # On wide circuits a nonzero amplitude can have a square
+                # below the float64 range. Preserve it in the table and CSV.
+                eprob = Decimal(emag) ** 2 if 0 < emag < 1e-154 else emag * emag
             rows.append(
                 {
                     "bits": bstr,
-                    "count": cnt,
-                    "sampled_p": ps,
+                    "count": None if res.get("top_only") else cnt,
+                    "sampled_p": None if res.get("top_only") else ps,
                     "llm_amp": lamp,
                     "llm_mag": lmag,
                     "llm_phase": lphase,
@@ -863,15 +922,18 @@ class _StudioJobs:
         with open(p, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             if res.get("triple_moments") is not None:
-                columns = ["bitstring", "shots_count", "sampled_prob", "sampling"]
+                columns = (["bitstring"] if res.get("top_only") else
+                           ["bitstring", "shots_count", "sampled_prob", "sampling"])
                 source = "exact" if res.get("exact_amp_map") is not None else "llm"
                 if res.get(source + "_amp_map") is not None:
-                    columns.extend(source + suffix for suffix in ("_amp_real", "_amp_imag", "_mag", "_phase_rad", "_prob"))
+                    label = "estimated" if res.get("wid_projected") else source
+                    columns.extend(label + suffix for suffix in ("_amp_real", "_amp_imag", "_mag", "_phase_rad", "_prob"))
                 elif res.get("magnitude_estimates"):
                     columns.extend(["estimated_magnitude", "estimated_probability"])
                 w.writerow(columns)
                 for r in rows:
-                    row = [r["bits"], r["count"], r["sampled_p"], res["sampling_note"]]
+                    row = ([r["bits"]] if res.get("top_only") else
+                           [r["bits"], r["count"], r["sampled_p"], res["sampling_note"]])
                     amp = r[source + "_amp"]
                     if amp is not None:
                         row.extend([amp.real, amp.imag, r[source + "_mag"], r[source + "_phase"], r[source + "_prob"]])
@@ -1161,6 +1223,7 @@ class SMQLLMGuiApp(_StudioJobs):
         ctrl = ttk.LabelFrame(self.root, text="Simulation & Amplitude Readout Controls")
         ctrl.pack(fill="x", padx=10, pady=4)
         col = 0
+        self.shot_fields = []
         for label, var, width in (
             ("Shots", self.var_shots, 7),
             ("Temperature", self.var_temp, 5),
@@ -1168,7 +1231,13 @@ class SMQLLMGuiApp(_StudioJobs):
             ("Top States", self.var_top, 4),
         ):
             ttk.Label(ctrl, text=label + ":").grid(row=0, column=col, **pad)
-            ttk.Entry(ctrl, textvariable=var, width=width).grid(row=0, column=col + 1, **pad)
+            entry = ttk.Entry(ctrl, textvariable=var, width=width)
+            entry.grid(row=0, column=col + 1, **pad)
+            if var is self.var_temp:
+                self.temp_entry = entry
+                self._wid_temp = None
+            if var is self.var_shots or var is self.var_seed:
+                self.shot_fields.append(entry)
             col += 2
         sampling = ttk.Frame(ctrl)
         sampling.grid(row=0, column=col, **pad)
@@ -1179,6 +1248,15 @@ class SMQLLMGuiApp(_StudioJobs):
         self.sampling.bind("<<ComboboxSelected>>", self._sampling_changed)
         options = ttk.Frame(ctrl)
         options.grid(row=1, column=0, columnspan=col + 4, sticky="ew", padx=6)
+        self.wid_options = ttk.Frame(ctrl)
+        self.wid_options.grid(row=2, column=0, columnspan=col + 4, sticky="w", padx=6)
+        self.wid_copy = ttk.Button(self.wid_options, text="Copy register", command=self._copy_wid)
+        self.wid_copy.grid(row=0, column=0)
+        self.var_wid_top = tk.BooleanVar(value=True)
+        self.wid_top = ttk.Checkbutton(self.wid_options, text="Top states only",
+                                       variable=self.var_wid_top, command=self._sampling_changed)
+        self.wid_top.grid(row=0, column=1, padx=8)
+        self.wid_options.grid_remove()
         self.compare = ttk.Checkbutton(options, text="Compare with exact simulator", variable=self.var_compare)
         self.compare.pack(side="left")
         self.var_neural_amps = tk.BooleanVar(value=False)
@@ -1367,6 +1445,8 @@ class SMQLLMGuiApp(_StudioJobs):
                 title = "Neural ψ (estimate)"
             if self.last and self.last.get("magnitude_estimates"):
                 title = {"llm_mag": "Est. |ψ|", "llm_prob": "Est. P"}.get(column, title)
+            if self.last and self.last.get("wid_projected"):
+                title = self._projected_titles.get(column, title)
             self.tree.heading(column, text=self.ui(title))
 
     # ------------------------------------------------------------------ Actions
@@ -1433,15 +1513,40 @@ class SMQLLMGuiApp(_StudioJobs):
         except Exception as e:
             messagebox.showerror(self.ui("QASM Validation Error"), str(e))
 
+    def _copy_wid(self):
+        if self._wid_value is not None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self._wid_hex())
+            self.ui.bind(self.var_status.set, "Copied Wid register as hexadecimal")
+
     def _sampling_changed(self, _event=None):
         mode = tuple(SAMPLING_MODES.values())[self.sampling.current()]
         triple = mode is not None
+        wid = mode == "wid"
         self.compare.configure(state="disabled" if self.busy or triple else "normal")
-        amps = triple and mode != "exact" and not self.busy
+        amps = triple and mode != "exact" and not wid and not self.busy
+        if wid:
+            self.wid_options.grid()
+            self.wid_copy.configure(state="disabled" if self.busy or self._wid_value is None else "normal")
+            self.wid_top.configure(state="disabled" if self.busy else "normal")
+        else:
+            self.wid_options.grid_remove()
+        for entry in self.shot_fields:
+            entry.configure(state="disabled" if wid and self.var_wid_top.get() else "normal")
+        if wid and self._wid_temp is None:
+            self._wid_temp = self.var_temp.get()
+            self.var_temp.set("1.0")
+            self.temp_entry.configure(state="readonly")
+        elif not wid and self._wid_temp is not None:
+            self.temp_entry.configure(state="normal")
+            self.var_temp.set(self._wid_temp)
+            self._wid_temp = None
         self.neural_amps.configure(state="normal" if amps else "disabled")
         enabled = amps and self.var_neural_amps.get()
         self.one_shot.configure(state="normal" if enabled else "disabled")
         caption = "▶ Sample & Show Amplitudes" if triple else "▶ Evolve & Compute Amplitudes"
+        if mode == "wid":
+            caption = "▶ Run Wid Step"
         if self.busy == "summing":
             caption = "Stop amplitude sum"
         self.btn_run.configure(text=self.ui(caption))
@@ -1452,7 +1557,9 @@ class SMQLLMGuiApp(_StudioJobs):
         self._sampling_changed()
         for b in (self.btn_load, self.btn_init, self.btn_qtrain, self.btn_parse):
             b.configure(state="disabled" if busy else "normal")
-        self.btn_run.configure(state="disabled" if (busy or self.sim is None) else "normal")
+        mode = tuple(SAMPLING_MODES.values())[self.sampling.current()]
+        needs_model = mode != "wid" and self.sim is None
+        self.btn_run.configure(state="disabled" if busy or needs_model else "normal")
         if not busy:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=0)
@@ -1507,14 +1614,23 @@ class SMQLLMGuiApp(_StudioJobs):
             self.btn_run.configure(state="disabled")
             self.ui.bind(self.var_eta.set, "Stopping complex sum…")
             return
-        if self.sim is None:
+        order = tuple(SAMPLING_MODES.values())[self.sampling.current()]
+        wid = order == "wid"
+        qasm = self.text.get("1.0", "end-1c" if wid else "end")
+        if order == "wid" and qasm.lstrip().startswith(("0x", "0X")):
+            self.ui.bind(self.var_eta.set, "")
+            self._set_busy(True, "Reading Wid register…")
+            self._start_execution(qasm, None, None, None, None, None, None, False, triple_moments=order)
+            return
+        if self.sim is None and not wid:
             self.init_fresh_model(silent=True)
         try:
-            shots = int(self.var_shots.get())
+            top_only = wid and self.var_wid_top.get()
+            shots = 0 if top_only else int(self.var_shots.get())
             temp = float(self.var_temp.get())
-            seed = int(self.var_seed.get())
+            seed = 0 if top_only else int(self.var_seed.get())
             top = max(1, int(self.var_top.get()))
-            if shots < 1:
+            if not top_only and shots < 1:
                 raise ValueError
         except ValueError:
             messagebox.showerror(
@@ -1523,21 +1639,21 @@ class SMQLLMGuiApp(_StudioJobs):
             )
             return
 
-        qasm = self.text.get("1.0", "end")
-        order = tuple(SAMPLING_MODES.values())[self.sampling.current()]
         compare = self.var_compare.get() and order is None
         sim, ck = self.sim, self.ck
-        assert sim is not None
+        assert wid or sim is not None
         self._prog_t0 = time.perf_counter()
         self._prog_last_t = self._prog_t0
         self._prog_last_done = 0
         self._prog_ewma_rate = 0.0
-        self.ui.bind(self.var_eta.set, "Parsing QASM & preparing gate stream ...  |  ETA: calculating...")
-        self._set_busy(True, "Preparing circuit…" if order == "exact"
+        self.ui.bind(self.var_eta.set, "" if order == "wid" else "Parsing QASM & preparing gate stream ...  |  ETA: calculating...")
+        self._set_busy(True, "Computing Wid Step…" if order == "wid"
+                       else "Preparing circuit…" if order == "exact"
                        else "Evolving quantum circuit via O(log G) neural scan ...")
 
         self._start_execution(qasm, sim, ck, shots, temp, seed, top, compare, triple_moments=order,
-                              neural_amplitudes=self.var_neural_amps.get(), one_shot=self.var_one_shot.get())
+                              neural_amplitudes=not wid and self.var_neural_amps.get(),
+                              one_shot=not wid and self.var_one_shot.get())
 
     # ------------------------------------------------------------------ Polling & Display
     def _poll(self) -> None:
@@ -1631,8 +1747,24 @@ class SMQLLMGuiApp(_StudioJobs):
                 elif kind == "sign_progress":
                     if not self._stop_amplitudes.is_set():
                         self.ui.bind(self.var_eta.set, payload)
+                elif kind == "wid_position":
+                    self._wid_value, self._wid_width, summary, note = payload
+                    self.last = None
+                    self.tree.delete(*self.tree.get_children())
+                    self.btn_csv.configure(state="disabled")
+                    self._draw_chart()
+                    self.ui.bind(self.var_metrics.set, summary)
+                    self.ui.bind(self.var_eta.set, "")
+                    self._set_busy(False, note)
                 elif kind == "result":
+                    if "wid_register" in payload:
+                        self._wid_value = payload["wid_register"]
+                        self._wid_width = (self._wid_value.bit_length() + 7) & ~7
                     self._set_busy(False)
+                    if payload.get("triple_moments") == "wid":
+                        self.ui.bind(self.var_eta.set, "")
+                        self._show_result(payload)
+                        continue
                     n_g = payload.get("gates", 0)
                     el_s = payload.get("elapsed_ms", 0.0) / 1000.0
                     rate_s = f"{n_g / max(el_s, 1e-6):,.0f}" if n_g > 0 else "—"
@@ -1672,8 +1804,8 @@ class SMQLLMGuiApp(_StudioJobs):
             self.var_view_mode.set("probabilities")
             self.tree["displaycolumns"] = ("bits", "count", "sampled_p")
         elif exact_only:
-            self.tree["displaycolumns"] = ("bits", "count", "sampled_p", "exact_amp",
-                                           "exact_mag", "exact_phase", "exact_prob")
+            fields = ("bits",) if res.get("top_only") else ("bits", "count", "sampled_p")
+            self.tree["displaycolumns"] = fields + ("exact_amp", "exact_mag", "exact_phase", "exact_prob")
         elif magnitudes:
             self.tree["displaycolumns"] = ("bits", "count", "sampled_p", "llm_mag", "llm_prob")
         elif has_exact_amp:
@@ -1722,7 +1854,7 @@ class SMQLLMGuiApp(_StudioJobs):
                 values=(
                     f"|{r['bits']}⟩",
                     r["count"],
-                    format_flex(r["sampled_p"]),
+                    format_flex(r["sampled_p"]) if r["sampled_p"] is not None else "—",
                     format_complex(r["llm_amp"]) if r["llm_amp"] is not None else "—",
                     format_flex(r["llm_mag"]) if r["llm_mag"] is not None else "—",
                     format_phase_pi(r["llm_amp"]) if r["llm_amp"] is not None else "—",
@@ -1734,7 +1866,11 @@ class SMQLLMGuiApp(_StudioJobs):
                 ),
             )
 
-        if res["tvd"] is not None:
+        if res.get("top_only"):
+            metrics = Message("{:,} qubits · {:,} ranked states · {:.1f} ms", res["n"], len(rows), res["elapsed_ms"])
+        elif res.get("triple_moments") == "wid":
+            metrics = Message("{:,} qubits · {:,} stored shots · {:.1f} ms", res["n"], res["shots"], res["elapsed_ms"])
+        elif res["tvd"] is not None:
             metrics = Message(
                 "Classical Fidelity: {:.4f}  |  State Overlap |⟨ψ_exact|ψ_LLM⟩|²: {:.4f}  |  TVD: {:.4f}  |  {:.1f} ms",
                 res["fidelity"], res["amp_fidelity"], res["tvd"], res["elapsed_ms"],
@@ -1745,7 +1881,9 @@ class SMQLLMGuiApp(_StudioJobs):
 
         parts = [Message("Executed {} qubits, {:,} gates in {:.1f} ms ({} distinct sampled states)",
                          res["n"], res["gates"], res["elapsed_ms"], len(res["counts"]))]
-        if res.get("triple_moments") is not None:
+        if res.get("triple_moments") == "wid":
+            parts = [res["sampling_note"]]
+        elif res.get("triple_moments") is not None:
             parts.insert(0, res["sampling_note"])
         if res["tvd"] is not None:
             parts.append(Message("TVD = {:.4f}  |  Overlap = {:.4f}", res["tvd"], res["amp_fidelity"]))
@@ -1932,7 +2070,8 @@ class SMQLLMGuiApp(_StudioJobs):
         if not res.get("magnitude_estimates"):
             self._draw_phase_wheel(c, w - 54, top + 54, 28)
         c.create_rectangle(w - 95, top + 108, w - 83, top + 118, fill=THEME["accent"], outline=THEME["accent_hi"])
-        c.create_text(w - 78, top + 113, text=self.ui("Exact |ψ|" if exact_only else "LLM |ψ|"),
+        c.create_text(w - 78, top + 113, text=self.ui("Est. |ψ|" if res.get("wid_projected") else
+                                                    "Exact |ψ|" if exact_only else "LLM |ψ|"),
                       anchor="w", fill=THEME["text"], font=("Sans", 8))
         if has_exact:
             c.create_rectangle(w - 95, top + 124, w - 83, top + 134, fill=THEME["accent_dim"], outline=THEME["exact_bar"])
@@ -1942,13 +2081,14 @@ class SMQLLMGuiApp(_StudioJobs):
         rows = res.get("display_rows") or self._collect_display_rows(res)
         if not rows:
             return
-        shots_only = res["llm_amp_map"] is None
-        series = [("Sampled", "sampled_p", THEME["sample_bar"])]
-        if not shots_only:
+        shots_only = res["llm_amp_map"] is None and res.get("exact_amp_map") is None
+        series = [] if res.get("top_only") else [("Sampled", "sampled_p", THEME["sample_bar"])]
+        if res["llm_amp_map"] is not None:
             series.insert(0, ("LLM |ψ|²", "llm_prob", THEME["accent"]))
         if res["exact_probs"] is not None or res.get("exact_amp_map") is not None:
-            series.append(("Exact |ψ|²", "exact_prob", THEME["exact_bar"]))
-        ymax = max(r[key] or 0.0 for r in rows for _, key, _ in series) * 1.15 or 1.0
+            series.append(("Est. P" if res.get("wid_projected") else "Exact |ψ|²",
+                           "exact_prob", THEME["exact_bar"]))
+        ymax = float(max(r[key] or 0.0 for r in rows for _, key, _ in series)) * 1.15 or 1.0
 
         left, right_pad, top, bottom = 54, 24, 36, (68 if res["n"] > 4 else 46)
         pw, ph = max(40, w - left - right_pad), max(40, h - top - bottom)
@@ -1969,7 +2109,9 @@ class SMQLLMGuiApp(_StudioJobs):
         c.create_text(
             left + 6,
             14,
-            text=self.ui("Sampled shot frequencies" if shots_only else "Born Probabilities |ψ(x)|² & Sampled Shot Frequencies"),
+            text=self.ui("Estimated probabilities" if res.get("wid_projected") else
+                         "Born probabilities" if res.get("top_only") else
+                         "Sampled shot frequencies" if shots_only else "Born Probabilities |ψ(x)|² & Sampled Shot Frequencies"),
             anchor="w",
             fill=THEME["accent_hi"],
             font=("Sans", 9, "bold"),
@@ -1984,7 +2126,7 @@ class SMQLLMGuiApp(_StudioJobs):
             for j, (_, key, color) in enumerate(series):
                 if r[key] is not None:
                     x = x0 + j * (bw + 1)
-                    y = top + ph - ph * r[key] / ymax
+                    y = top + ph - ph * float(r[key]) / ymax
                     c.create_rectangle(x, y, x + bw, top + ph, fill=color, outline="")
             cx_label = x0 + (n_bars * bw) * 0.5
             lbl = f"|{r['bits']}⟩"
