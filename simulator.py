@@ -464,7 +464,8 @@ class LLMQuantumSimulator:
 
         triple_moments allows local moments of that order when necessary.
         triple_coherent uses the full sign sum instead, which can take
-        exponential time. Both modes retain gate fitting and neural readout.
+        exponential time. At unit temperature, a Householder QR plan samples
+        the fitted gates directly. Other paths retain the neural readout.
         """
         if triple_coherent and triple_moments is not None:
             raise ValueError("Choose either triple_coherent or triple_moments")
