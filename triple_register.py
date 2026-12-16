@@ -24,6 +24,7 @@ class TripleRegister(TensorRegister):
         self.geometry = None
         self._moments = None
         self._parity = None
+        self._standard = None
         self._constraints = {}
         self.parity_info = None
         self._readout_stream = None
@@ -79,6 +80,14 @@ class TripleRegister(TensorRegister):
     @property
     def readout_batch(self):
         if self.geometry.plan is None:
+            if self._standard is None and self._readout_stream is not None:
+                from .triple_householder import standard_columns
+                self._standard = standard_columns(self.geometry, self._readout_stream,
+                                                  self.budget - self.storage)
+                if self._standard is not None:
+                    self.storage += self._standard.nbytes
+            if self._standard is not None:
+                return self._standard.readout_batch
             return self.geometry.readout_batch
         return max(1, (self.budget - self.storage) // (128 * self.n))
 
@@ -96,13 +105,16 @@ class TripleRegister(TensorRegister):
             field = field.joint
         if self._readout_stream is not None:
             # A previous amplitude query must not reduce the shot workspace.
+            if self._standard is not None:
+                self.storage -= self._standard.nbytes
+                self._standard = None
             if self._amplitudes is not None:
                 self.storage -= self._amplitudes.nbytes
                 self._amplitudes = None
             self._parity, self.parity_info = triple_parity.stream_readout(
                 self.n, self._readout_stream, self.budget - self.storage, correction=correction
             )
-            # The real-valued shot plan cannot supply complex phases.
+            # Keep the operators for readers without complex phases.
             self._amp_stream = self._readout_stream
             self._readout_stream = None
             self._constraints = self.parity_info.pop("constraints", {})
@@ -169,6 +181,8 @@ class TripleRegister(TensorRegister):
         """Read only Triple parity plans. Never request a vertex-field sweep."""
         from .triple_amplitudes import AmplitudePlan, AmplitudesUnavailable, compile_amplitudes
 
+        if max_bond is not None and getattr(self._parity, "columns", None) is not None:
+            return self._parity
         if self._neural_plan is not None and self._neural_plan[0] == max_bond:
             return self._neural_plan[1]
         if isinstance(self._amplitudes, AmplitudePlan):
@@ -188,6 +202,8 @@ class TripleRegister(TensorRegister):
 
     def triple_log_amplitudes(self, bits):
         """Bounded complex readout, independent of the sampled probabilities."""
+        if getattr(self._parity, "columns", None) is not None:
+            return self._parity.log_amplitudes(bits)
         if isinstance(self.geometry, TetrahedralMap):
             return self.log_amplitudes(bits)
         from .triple_amplitudes import AmplitudePlan, AmplitudesUnavailable, UnsupportedFit, compile_amplitudes
@@ -221,6 +237,8 @@ class TripleRegister(TensorRegister):
         return self._amplitudes.log_amplitudes(bits)
 
     def log_amplitudes(self, bits):
+        if self._standard is not None:
+            return self._standard.log_amplitudes(bits)
         if not isinstance(self.geometry, TetrahedralMap):
             return self.geometry.log_amplitudes(bits)
         size = self.n * 64 + 64
@@ -231,7 +249,7 @@ class TripleRegister(TensorRegister):
 
     def conditionals(self, bits):
         self._check_workspace(64 * (self.n + len(bits)))
-        yield from self.geometry.conditionals(bits)
+        yield from (self._standard or self.geometry).conditionals(bits)
 
     def observables(self):
-        return self.geometry.observables(self.device)
+        return (self._standard or self.geometry).observables(self.device)

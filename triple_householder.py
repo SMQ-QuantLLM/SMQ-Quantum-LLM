@@ -89,24 +89,68 @@ def _cross(left, right, a, b):
     return q, np.ascontiguousarray(y @ triangular.T)
 
 
+def _fused_local(n, ops):
+    """Combine a wire's local factors up to the next CZ that touches it."""
+    pending = [None] * n
+    for a, b, op in ops:
+        if b < 0:
+            pending[a] = op if pending[a] is None else op @ pending[a]
+            continue
+        for q in (a, b):
+            if pending[q] is not None:
+                yield q, -1, pending[q]
+                pending[q] = None
+        yield a, b, op
+    for q, matrix in enumerate(pending):
+        if matrix is not None:
+            yield q, -1, matrix
+
+
+def _full_update(coefficients, strides, a, b, op):
+    """A complete basis lets CZ act directly on the shared column labels."""
+    if b >= 0:
+        lo, hi = sorted((strides[a], strides[b]))
+        coefficients.reshape(-1, 2, hi // (2 * lo), 2, lo)[:, 1, :, 1, :] *= -1
+        return
+    pairs = coefficients.reshape(-1, 2, strides[a])
+    if op[0, 1] == op[1, 0] == 0:
+        pairs[:, 0] *= op[0, 0]
+        pairs[:, 1] *= op[1, 1]
+    else:
+        np.einsum("ij,ajb->aib", op, pairs, out=pairs)
+
+
 def _evolve(n, cut, ops):
     sizes = (cut, n - cut)
     blocks = [np.eye(1 << size, 1, dtype=np.complex128) for size in sizes]
     wires = [(side, 1 << i) for side, size in enumerate(sizes) for i in reversed(range(size))]
+    small = int(cut > n - cut)
+    width = len(blocks[small])
+    strides = [i if side == small else i * width for side, i in wires]
+    coefficients = None
     phase = 1.
-    for a, b, op in ops:
+    for a, b, op in _fused_local(n, ops):
         h, i = wires[a]
-        if b < 0:
+        if b >= 0:
+            phase *= op
+            g, j = wires[b]
+            if coefficients is None and h != g and 2 * blocks[small].shape[1] == width:
+                # The next QR would return a square basis. Choose the identity
+                # instead and transfer the old basis to the partner once. All
+                # subsequent crossings are diagonal in these coordinates.
+                coefficients = blocks[1 - small] @ blocks[small].T
+                blocks[small] = np.eye(width, dtype=complex)
+                blocks[1 - small] = coefficients
+        if coefficients is not None:
+            _full_update(coefficients, strides, a, b, op)
+        elif b < 0:
             _local(blocks[h], i, op)
-            continue
-        phase *= op
-        g, j = wires[b]
-        if h == g:
+        elif h == g:
             mask = i | j
             blocks[h][(np.arange(len(blocks[h])) & mask) == mask] *= -1
         else:
             blocks[h], blocks[g] = _cross(blocks[h], blocks[g], i, j)
-    blocks[0] *= phase
+    blocks[1 - small] *= phase
     return blocks
 
 
@@ -125,13 +169,19 @@ class HouseholderReadout:
     """Marginalize the right block, then open only requested left prefixes."""
     exact_zeros = True
 
-    def __init__(self, left, right, constraints, available):
+    def __init__(self, left, right, constraints, available, *, complete=False):
         self.left, self.right = left, right
         self.constraints = constraints
         self.cut = len(left).bit_length() - 1
         self.n = self.cut + len(right).bit_length() - 1
-        gram = right.T @ right.conj()
-        mass = np.einsum("ij,ij->i", left @ gram, left.conj()).real.clip(min=0.)
+        self.columns = None
+        if complete:
+            self.columns = right.T if len(left) <= len(right) else left
+            mass = np.einsum("ij,ij->i", self.columns.real, self.columns.real)
+            mass += np.einsum("ij,ij->i", self.columns.imag, self.columns.imag)
+        else:
+            gram = right.T @ right.conj()
+            mass = np.einsum("ij,ij->i", left @ gram, left.conj()).real.clip(min=0.)
         if not np.isfinite(mass).all() or mass.sum() <= 0:
             raise FloatingPointError("Invalid Householder readout mass")
         self.levels = _levels(mass)
@@ -140,6 +190,33 @@ class HouseholderReadout:
         # At unit temperature we only need two indices per shot and a
         # single right-block distribution, even for repeated prefixes.
         self.draw_batch = max(1, (available - self.nbytes - 64 * (len(left) + len(right))) // 128)
+
+    def log_amplitudes(self, bits):
+        """Index the completed complex response before any measurement."""
+        words = bits.detach().cpu().numpy().astype(np.intp, copy=False)
+        def labels(part):
+            return part @ (1 << np.arange(part.shape[1] - 1, -1, -1))
+
+        row, column = labels(words[:, :self.cut]), labels(words[:, self.cut:])
+        values = self.columns[row, column]
+        magnitude = abs(values)
+        with np.errstate(divide="ignore"):
+            logmag = np.log(magnitude)
+        phase = values / np.where(magnitude, magnitude, 1.)
+        return tuple(torch.from_numpy(x).to(bits.device) for x in (logmag, phase))
+
+    def observables(self, device):
+        """Standard Studio readout from the same normalized shared columns."""
+        values = self.columns.reshape((2,) * self.n)
+        prob = abs(values)**2
+        obs = []
+        for q in range(self.n):
+            zero, one = np.moveaxis(values, q, 0)
+            coherence = 2 * np.sum(zero.conj() * one)
+            a, b = np.moveaxis(prob, (q, (q + 1) % self.n), (0, 1))
+            obs.append([coherence.real, coherence.imag, a.sum() - b.sum(),
+                        a[0].sum() - a[1].sum() - b[0].sum() + b[1].sum()])
+        return torch.tensor([obs], dtype=torch.float32, device=device)
 
     def _support(self, mass, start, stop, previous=0):
         """Restrict a block distribution to the proven affine checks."""
@@ -172,7 +249,8 @@ class HouseholderReadout:
             start = 0
             for label, count in zip(labels, counts):
                 rows = order[start:start + count]
-                mass = np.abs(self.right @ self.left[label])**2
+                amplitudes = self.columns[label] if self.columns is not None else self.right @ self.left[label]
+                mass = np.abs(amplitudes)**2
                 prob = self._support(mass, self.cut, self.n, int(label))
                 second[rows] = rng.choice(len(self.right), size=count, p=prob)
                 start += count
@@ -204,11 +282,54 @@ class HouseholderReadout:
         if bits.shape[1] <= self.cut:
             return
         labels, inverse = np.unique(prefix, return_inverse=True)
-        mass = np.abs(self.left[labels] @ self.right.T)**2
+        amplitudes = self.columns[labels] if self.columns is not None else self.left[labels] @ self.right.T
+        mass = np.abs(amplitudes)**2
         prefix.fill(0)
         for i, table in enumerate(_levels(mass)[:bits.shape[1] - self.cut], self.cut):
             yield self._conditional(table[inverse, prefix], bits, i)
             prefix = 2 * prefix + bits[:, i].detach().cpu().numpy()
+
+
+def standard_columns(field, stream, available):
+    """Avoid a wider paired sign sweep when the exact two-block basis fits.
+
+    Standard keeps the raw one-wire predictions, including any residual.
+    Only exact CX and CZ matrices can use this factorization.
+    """
+    from .triple_parity import _CX, _CZ, _H
+    from .vertex_field import VertexField, _min_degree
+
+    n = field.n
+    if (not isinstance(field, VertexField) or field.reversible or n < 2
+            or stream is None or (128 << n) > available):
+        return None
+    cut = n // 2
+    width, height = 1 << cut, 1 << (n - cut)
+    space = available - 512 * (len(stream.wiring) + n)
+    if 16 * width * (14 * width + 4 * height) + 128 * (width + height + n) > space:
+        return None
+    scopes = [labels for labels, _ in field.fields]
+    if _min_degree(scopes, field.size, (available // 96).bit_length() // 2, fill=True) is not None:
+        return None
+    ops = []
+    crossings = 0
+    for a, b, matrix in stream.gates(len(stream.wiring)):
+        op = matrix.numpy()
+        if b < 0:
+            ops.append((a, b, op))
+            continue
+        crossings += (a < cut) != (b < cut)
+        if np.array_equal(op, _CZ):
+            ops.append((a, b, 1.))
+        elif np.array_equal(op, _CX):
+            ops.extend(((b, -1, _H), (a, b, 1.), (b, -1, _H)))
+        else:
+            return None
+    if crossings < cut:
+        return None
+    left, right = _evolve(n, cut, ops)
+    right /= np.sqrt(np.sum(abs(right)**2))
+    return HouseholderReadout(left, right, {}, space, complete=True)
 
 
 def householder_readout(n, stream, available, info, constraints, correction):
@@ -246,7 +367,8 @@ def householder_readout(n, stream, available, info, constraints, correction):
         left, right = _evolve(n, cut, ops)
     except np.linalg.LinAlgError:
         return None
-    view = HouseholderReadout(left, right, constraints, space)
+    view = HouseholderReadout(left, right, constraints, space, complete=count >= min(cut, n - cut))
+    view.error = error
     if view.readout_batch < 1:
         return None
     info.update(householder_cut=cut, householder_crossings=count, householder_columns=left.shape[1],
