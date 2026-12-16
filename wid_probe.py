@@ -44,7 +44,16 @@ def _check_known(qasm, record, shots, seed, top):
         words = tuple("00" if x < (2+np.sqrt(2))/4 else "11" for x in draws)
     else:
         return
-    ranked = sorted(expected, key=lambda w: (-abs(expected[w]), w))[:top]
+    if record.top_only:
+        # Compact output contains only sampled candidates, not a shot archive.
+        if qasm == INTERFERENCE:
+            draws = np.random.default_rng(seed % (1 << 64)).random(shots or 4096)
+            seen = {"00" if x < (2+np.sqrt(2))/4 else "11" for x in draws}
+        else:
+            seen = set(expected)
+    else:
+        seen = set(words)
+    ranked = sorted(seen, key=lambda w: (-abs(expected[w]), w))[:top]
     error = max((abs(record.amplitudes.get(w, 0j) - expected[w]) for w in ranked), default=0.)
     if record.top_only:
         print(f"Matching analytic ranking {list(record.amplitudes) == ranked}")
@@ -55,13 +64,13 @@ def _check_known(qasm, record, shots, seed, top):
         raise RuntimeError("Wid output disagrees with the analytic circuit result")
 
 
-def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
+def probe(qasm, shots=4096, seed=42, top=16, *, compare=False, top_only=False):
     start = wid.encode_run(qasm, shots, seed, top, top_only=top_only)
     # Observe the actual simulator entry point without replacing any function.
     watched = {fn.__code__: fn.__name__ for fn in
                (wid.WidOracle.submit, wid.WidOracle.invoke, wid.WidOracle.evolve,
                 wid.execute_run, wid.wid_jump, wid._inspect_position, wid._program,
-                leader_factors, _factor_program, _Readout.strongest, wid._rank_outputs, wid._readout,
+                leader_factors, _factor_program, _Readout.strongest, wid._sample_ranked, wid._rank_outputs, wid._readout,
                 wid._draw_digits, _ranked_inverse)}
     calls = dict.fromkeys(watched.values(), 0)
     trace = []
@@ -69,15 +78,15 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
     entered = set()
     suspended = []
     handoff = None
-    largest = 0
+    distinct = 0
 
     def observe(frame, event, arg):
-        nonlocal terminal, invocation, handoff, largest
+        nonlocal terminal, invocation, handoff, distinct
         name = watched.get(frame.f_code)
         if name is None:
             return
-        if event == "return" and name == "leader_factors" and arg:
-            largest = max(len(view.ranking) for _, view in arg)
+        if event == "call" and name == "_rank_outputs":
+            distinct = len(frame.f_locals["candidates"])
         if event == "return" and name == "invoke" and arg is not None:
             handoff = arg
             trace.append("handoff")
@@ -107,9 +116,9 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
         position, record = LLMQuantumSimulator.wid_step(start)
     finally:
         sys.setprofile(previous)
-    if (trace != ["submit", "invoke", "_program", "leader_factors", "_rank_outputs", "_readout",
+    if (trace != ["submit", "invoke", "_program", "leader_factors", "_sample_ranked", "_rank_outputs",
                   "handoff", "wid_jump", "_inspect_position"]
-            or not 1 <= largest <= WID_LEADERS
+            or not distinct
             or suspended != [True, True] or getgeneratorstate(invocation) != GEN_CLOSED):
         raise RuntimeError(f"Unexpected Wid sequence {trace}, suspension checks {suspended}")
     if (terminal is None or terminal.tick != -1 or terminal.register != position
@@ -119,7 +128,7 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
     print(" → ".join(trace))
     print(f"Oracle invocations {calls['invoke']}   Jumps {calls['wid_jump']}   "
           f"Full outcome scans {calls['strongest']}   Reference runs {calls['execute_run']}")
-    print(f"Oracle handoff {handoff.bit_length():,} bits   Largest local ranking {largest}")
+    print(f"Oracle handoff {handoff.bit_length():,} bits   Distinct sampled candidates {distinct:,}")
     print(f"Oracle suspended during jump and read {all(suspended)}")
     print(f"Valid result record {record is not None}")
     if record is None:
@@ -134,11 +143,11 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
     if top_only:
         if (calls["_draw_digits"] or record.shots or record.counts
                 or len(record.amplitudes) > min(top, WID_LEADERS)):
-            raise RuntimeError("Expected bounded ranked output without sampling")
+            raise RuntimeError("Expected bounded ranked output without archived shots")
         expected_bytes = 24 + len(record.amplitudes) * ((terminal.qubits + 7) // 8 + 16)
         if (position.bit_length() + 7) // 8 != expected_bytes or wid.read_top(position, top) != record.amplitudes:
             raise RuntimeError("Invalid compact ranked output")
-        print(f"Ranked states {len(record.amplitudes):,}   Shots 0   Amplitudes {record.amplitudes}")
+        print(f"Ranked states {len(record.amplitudes):,}   Archived shots 0   Amplitudes {record.amplitudes}")
     else:
         print(f"First shot {record.shots[0]}   Amplitudes {record.amplitudes}")
     _check_known(qasm, record, shots, seed, top)
@@ -167,17 +176,16 @@ def main():
     inputs.add_argument("circuit", type=Path, nargs="?", help="QASM file. Defaults to two X gates.")
     inputs.add_argument("--interference", action="store_true",
                         help="Check H, T, H and CX against their analytic complex amplitudes.")
-    parser.add_argument("--shots", type=int, default=1)
+    parser.add_argument("--shots", type=int, default=4096, help="Number of oracle draws.")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--top", type=int, help="Result limit. Defaults to 16 for --top-only or 1 for shots.")
-    parser.add_argument("--top-only", action="store_true", help="Rank by probability without generating shots.")
+    parser.add_argument("--top", type=int, default=16, help="Limit on returned candidates.")
+    parser.add_argument("--top-only", action="store_true", help="Store the leaders without archiving the draws.")
     parser.add_argument("--compare", action="store_true",
                         help="After the jump, run the separate forward reference. Can be expensive.")
     args = parser.parse_args()
     qasm = args.circuit.read_text(encoding="utf-8") if args.circuit else (
         INTERFERENCE if args.interference else EXAMPLE)
-    top = args.top if args.top is not None else (16 if args.top_only else 1)
-    probe(qasm, args.shots, args.seed, top, compare=args.compare, top_only=args.top_only)
+    probe(qasm, args.shots, args.seed, args.top, compare=args.compare, top_only=args.top_only)
 
 
 if __name__ == "__main__":

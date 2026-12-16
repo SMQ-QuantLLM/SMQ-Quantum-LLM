@@ -514,26 +514,25 @@ def _ranked_inverse(circuit, budget, source, clock_bits, progress):
 
 WID_LEADERS = 16
 # A fixed sparse workspace, independent of both qubit count and display limit.
-# On overflow the oracle switches to a bounded set of coherent coefficients.
+# On overflow draw through all transitions, without keeping just the largest ones.
 _WORKING_TERMS = 4096
-_PROJECTED_TERMS = 32
 
 
-def _select_leaders(candidates, limit, *, bound_error=0):
+def _select_leaders(candidates, limit):
     """Rank by negative probability. Spread only a tie across the cutoff.
 
     Keeping the smallest integers in a flat band fixes all high bits to zero.
-    Break that tie by distance to the nearest already retained word. Only
-    *unfinished bounds* get a rounding allowance. Final scores never do.
+    Break that tie by distance to the nearest already retained word.
+    A strictly stronger candidate always wins.
     """
     rows = sorted(candidates)
     if len(rows) <= limit:
         return rows
     cutoff = rows[limit - 1][0]
-    if rows[limit][0] > cutoff + bound_error:
+    if rows[limit][0] > cutoff:
         return rows[:limit]
-    best = [row for row in rows[:limit] if row[0] < cutoff - bound_error]
-    tied = {row[1]: row for row in rows[len(best):] if row[0] <= cutoff + bound_error}
+    best = [row for row in rows[:limit] if row[0] < cutoff]
+    tied = {row[1]: row for row in rows[len(best):] if row[0] == cutoff}
     distance = {w: min(((w ^ row[1]).bit_count() for row in best), default=None)
                 for w in tied}
     while len(best) < limit:
@@ -563,12 +562,10 @@ def strongest_products(factors, n, limit):
         positions = tuple(n - q - 1 for q in reversed(wires))
         local = [(mass, _scatter(word, positions), a, b)
                  for mass, word, a, b in readout.strongest(limit)]
+        # Both weights are negative for ascending heap order. For ties the
+        # original wire order gives a reproducible choice of basis words.
         streams = (products(prefix, local) for prefix in best)
-        if limit <= WID_LEADERS:
-            # At most 16 x 16 products, regardless of the register width.
-            best = _select_leaders((row for stream in streams for row in stream), limit)
-        else:
-            best = list(islice(merge(*streams), limit))
+        best = list(islice(merge(*streams), limit))
         num *= readout.layout.num
         den *= readout.layout.den
     return [(word, complex(a * num / den, b * num / den)) for _, word, a, b in best]
@@ -640,91 +637,228 @@ def _final_rotations(ops, n):
     return prefix, tail
 
 
-class _FinalBasis:
-    """Finish local rotations on the retained coefficients without listing outcomes.
+def _local_basis(n, tail):
+    matrices = np.tile(np.eye(2, dtype=complex), (n, 1, 1))
+    for name, (q,), params in tail:
+        matrices[q] = gate_1q(name, params).numpy().reshape(2, 2) @ matrices[q]
+    return matrices
 
-    A column is keyed by its still unmeasured input suffix. For a given output
-    prefix all terms with the same remaining suffix must interfere before the
-    oracle can score that prefix. The number of columns never increases.
+
+def _bits_for_words(words, n):
+    if not n:
+        return np.empty((len(words), 0), np.uint8)
+    stride = (n + 7) // 8
+    raw = b"".join(w.to_bytes(stride, "big") for w in words)
+    return np.unpackbits(np.frombuffer(raw, np.uint8).reshape(len(words), stride), axis=1)[:, -n:]
+
+
+class _FinalBasis:
+    """Conditional draws from an exact sparse input followed by local rotations.
+
+    Columns with equal unmeasured suffixes interfere before each draw.
+    The number of columns never increases, even for full output support.
     """
 
     def __init__(self, n, tail, state, num, den):
         self.initial = np.array([complex(x*num/den, y*num/den) for x, y in state.values()])
-        matrices = np.tile(np.eye(2, dtype=complex), (n, 1, 1))
-        for name, (q,), params in tail:
-            matrices[q] = gate_1q(name, params).numpy().reshape(2, 2) @ matrices[q]
         keys = list(state)
         self.steps = []
-        self.num = self.den = 1
-        for q, u in enumerate(matrices):
+        for q, u in enumerate(_local_basis(n, tail)):
             mask = 1 << (n - 1 - q)
             old = {key: i for i, key in enumerate(keys)}
             keys = sorted({key & (mask - 1) for key in keys})
             zero = np.array([old.get(key, len(old)) for key in keys])
             one = np.array([old.get(key | mask, len(old)) for key in keys])
-            # Scale each matrix by its largest entry. Subsequent entries are
-            # bounded by one, so the current L1 norm bounds every completion.
-            scale = float(np.max(np.abs(u)))
-            a, b = scale.as_integer_ratio()
-            self.num *= a
-            self.den *= b
-            self.steps.append((zero, one, u / scale))
-
-    @staticmethod
-    def _split(values, step):
-        zero, one, u = step
-        # The extra column is the zero coefficient for an absent predecessor.
-        source = np.empty((len(values), values.shape[1] + 1), complex)
-        source[:, :-1] = values
-        source[:, -1] = 0
-        a, b = source[:, zero], source[:, one]
-        return u[0, 0]*a + u[0, 1]*b, u[1, 0]*a + u[1, 1]*b
-
-    def leaders(self):
-        words, values = [0], self.initial[None, :]
-        excluded = 0.
-        for q, step in enumerate(self.steps):
-            joined = np.concatenate(self._split(values, step))
-            bounds = np.abs(joined).sum(axis=1)
-            rows = [(-bound, (words[i % len(words)] << 1) | (i // len(words)), i)
-                    for i, bound in enumerate(bounds) if bound > 0]
-            # Balanced rotations can differ by one ulp after evaluating pi/2.
-            # Do not let accumulated roundoff decide an unfinished prefix.
-            error = (q + 1) * 8 * np.finfo(float).eps * bounds.max() if q + 1 < len(self.steps) else 0
-            keep = _select_leaders(rows, WID_LEADERS, bound_error=error)
-            if len(keep) < len(rows):
-                chosen = {i for _, _, i in keep}
-                excluded = max(excluded, max(-v for v, _, i in rows if i not in chosen))
-            words = [word for _, word, _ in keep]
-            values = joined[[i for _, _, i in keep]]
-        # At the last bit the vectors are scalar amplitudes. Certify the
-        # ranking only when no omitted bound could displace a returned word.
-        uncertain = excluded > 0 and (len(words) < WID_LEADERS or excluded > -keep[-1][0])
-        pairs = [(float(z.real).as_integer_ratio(), float(z.imag).as_integer_ratio())
-                 for z in values[:, 0]]
-        scale = max(max(b, d) for (_, b), (_, d) in pairs)
-        state = {word: (x * (scale // b), y * (scale // d))
-                 for word, ((x, b), (y, d)) in zip(words, pairs)}
-        return state, self.num, self.den * scale, uncertain
+            self.steps.append((zero, one, u))
 
     def draw(self, rng, first):
-        """Use the same coherent columns for optional ordered shots."""
         bits = np.empty((len(first), len(self.steps)), np.uint8)
         values = np.broadcast_to(self.initial, (len(first), len(self.initial)))
-        for q, step in enumerate(self.steps):
-            zero, one = self._split(values, step)
+        scale = np.ones(len(first))
+        for q, (iz, io, u) in enumerate(self.steps):
+            source = np.empty((len(values), values.shape[1] + 1), complex)
+            source[:, :-1] = values
+            source[:, -1] = 0
+            a, b = source[:, iz], source[:, io]
+            zero = u[0, 0]*a + u[0, 1]*b
+            one = u[1, 0]*a + u[1, 1]*b
             p0 = (np.abs(zero)**2).sum(axis=1)
             p1 = (np.abs(one)**2).sum(axis=1)
-            u = first if q == 0 else rng.random(len(first))
-            selected = u >= p0 / (p0 + p1)
+            uniform = first if q == 0 else rng.random(len(first))
+            selected = uniform >= p0 / (p0 + p1)
             bits[:, q] = selected
             values = np.where(selected[:, None], one, zero)
-            values /= np.sqrt(np.where(selected, p1, p0))[:, None]
-        return bits
+            norm = np.sqrt(np.where(selected, p1, p0))
+            values /= norm[:, None]
+            scale *= norm
+        return bits, values[:, 0] * scale
 
 
-class _Leaders:
-    """One bounded list of nonzero coefficients in qubit-zero-first order."""
+@lru_cache(maxsize=256)
+def _path_transition(name, params, arity):
+    """Column-wise importance proposal with support on every nonzero transition."""
+    columns, a, b = _matrix(name, params, arity)
+    table = np.zeros((len(columns), len(columns)), complex)
+    for src, column in enumerate(columns):
+        for dst, x, y in column:
+            table[src, dst] = complex(x*a/b, y*a/b)
+    mass = np.abs(table)
+    total = mass.sum(axis=1)
+    phase = np.divide(table, mass, out=np.zeros_like(table), where=mass != 0)
+    if all(len(column) == 1 for column in columns):
+        return mass.argmax(axis=1), phase, None
+    return (mass / total[:, None]).cumsum(axis=1)[:, :-1], phase, np.log(total)
+
+
+class _PathPopulation:
+    """Importance-sampled paths for a group too wide for exact sparse evolution.
+
+    Draw through the entire transition support. At each step U[y,x]/p(y|x)
+    gives a complex path weight. Sum paths sharing an endpoint before taking
+    magnitudes. Normalizing this finite sample is approximate.
+    """
+
+    def __init__(self, n, state, remaining, tail):
+        self.n = n
+        self.words = _bits_for_words(state, n)
+        width = max(abs(t).bit_length() for z in state.values() for t in z)
+        amplitudes = np.array([complex(x / (1 << width), y / (1 << width))
+                               for x, y in state.values()])
+        absolute = np.abs(amplitudes)
+        self.cdf = np.cumsum(absolute / absolute.sum())
+        self.phase = np.divide(amplitudes, absolute, out=np.zeros_like(amplitudes),
+                               where=absolute > 0)
+        self.ops = [(qs, *_path_transition(g, params, len(qs))) for g, qs, params in remaining]
+        self.tail = _local_basis(n, tail)
+
+    def _paths(self, rng, first):
+        count = len(first)
+        index = np.searchsorted(self.cdf, first * self.cdf[-1], side="right")
+        bits = self.words[index].T.copy()
+        phase = self.phase[index]
+        logs = np.zeros(count)
+        for qs, table, phases, scale in self.ops:
+            code = bits[qs[0]].copy()
+            for q in qs[1:]:
+                code = (code << 1) | bits[q]
+            if scale is None:
+                dst = table[code]
+            else:
+                u = rng.random(count)
+                dst = (u >= table[code, 0]).astype(np.uint8)
+                for j in range(1, table.shape[1]):
+                    dst += u >= table[code, j]
+                logs += scale[code]
+            phase *= phases[code, dst]
+            for shift, q in enumerate(reversed(qs)):
+                bits[q] = (dst >> shift) & 1
+        packed = np.packbits(bits.T, axis=1)
+        unique, inv = np.unique(packed, axis=0, return_inverse=True)
+        coeff = np.zeros(len(unique), complex)
+        np.add.at(coeff, inv.reshape(-1), phase * np.exp(logs - logs.max()))
+        norm = np.linalg.norm(coeff)
+        if not norm:
+            raise FloatingPointError("The sampled Wid paths canceled. Increase the number of draws.")
+        return np.unpackbits(unique, axis=1, count=self.n), coeff / norm
+
+    def draw(self, rng, first):
+        paths, coeff = self._paths(rng, first)
+        # The mixture proposes outputs across the entire local product basis.
+        # Correct for interference using all sampled paths for each proposal.
+        weights = np.abs(coeff)**2
+        cdf = weights.cumsum()
+        chosen = np.searchsorted(cdf, rng.random(len(first)) * cdf[-1], side="right")
+        p0 = np.abs(self.tail[:, 0, :])**2
+        bits = (rng.random((len(first), self.n)) >=
+                p0[np.arange(self.n), paths[chosen]]).astype(np.uint8)
+        amplitudes, ratios = _score_paths(paths, coeff, self.tail, bits)
+        total = ratios.sum()
+        if not np.isfinite(total) or total <= 0:
+            raise FloatingPointError("The sampled Wid outputs have zero mass. Increase the number of draws.")
+        # Systematic resampling retains every row when the weights are equal.
+        positions = (rng.random() + np.arange(len(first))) * (total / len(first))
+        keep = np.searchsorted(np.cumsum(ratios), positions, side="right")
+        rng.shuffle(keep)
+        return bits[keep], amplitudes[keep]
+
+
+def _score_paths(paths, coeff, matrices, outputs):
+    """Compute the sampled coherent sum and its proposal ratio in small tiles.
+
+    For binary x,y, log(U[y,x]) has constant, x, y and xy coefficients.
+    Evaluate those terms for entire batches. An exact zero is a forbidden
+    transition and is masked explicitly.
+    """
+    a = paths.astype(float)
+    amps = np.empty(len(outputs), complex)
+    ratios = np.empty(len(outputs))
+    zero = matrices == 0
+    entries = np.log(np.where(zero, 1., matrices))
+
+    def terms(matrix):
+        fixed = matrix[:, 0, 0]
+        x = matrix[:, 0, 1] - fixed
+        y = matrix[:, 1, 0] - fixed
+        xy = matrix[:, 1, 1] - fixed - x - y
+        return fixed.sum() + a @ x, y, (a * xy).T.copy()
+
+    base, linear, pair = terms(entries)
+    real, imag = pair.real.copy(), pair.imag.copy()
+    forbidden = terms(zero.astype(float)) if zero.any() else None
+    for start in range(0, len(outputs), 128):
+        sl = slice(start, start + 128)
+        bits = outputs[sl].astype(float)
+        log = base[None, :] + (bits @ linear)[:, None]
+        log.real += bits @ real
+        log.imag += bits @ imag
+        if forbidden is not None:
+            c, b, cross = forbidden
+            log[c[None, :] + (bits @ b)[:, None] + bits @ cross > 0] = -np.inf
+        peak = log.real.max(axis=1)
+        contributions = np.exp(log - peak[:, None]) * coeff
+        value = contributions.sum(axis=1)
+        amps[sl] = np.exp(peak) * value
+        ratios[sl] = np.abs(value)**2 / (np.abs(contributions)**2).sum(axis=1)
+    return amps, ratios
+
+
+def _reduce_operations(ops):
+    """Remove inverse pairs before sampling any intermediate circuit paths."""
+    from .gates import extract_gate_ops_ccx, simplify_gate_ops
+
+    # The gate simplifier recognizes Toffoli kickback in primitive form.
+    # Keep rotations out of its modulo-2π rules, which can change global phase.
+    if all(not p for _, _, p in ops):
+        expanded = [ins for op in ops for ins in
+                    (extract_gate_ops_ccx(*op[1]) if op[0] == "CCX" else (op,))]
+        reduced = simplify_gate_ops(expanded)
+        if len(reduced) < len(ops):
+            ops = reduced
+
+    # A QASM inverse can use a different U3 parameterization. Check the
+    # complex product itself, including the common phase, before removing it.
+    if not any(g == "U" for g, _, _ in ops):
+        return ops
+    stack = []
+    inv = {"CX", "CZ", "SWAP", "CCX", "CSWAP", "H", "X", "Y", "Z"}
+    for op in ops:
+        name, qs, params = op
+        if stack and stack[-1][:2] == op[:2]:
+            if name in inv:
+                stack.pop()
+                continue
+            if name == "U":
+                left = gate_1q(name, stack[-1][2]).numpy().reshape(2, 2)
+                right = gate_1q(name, params).numpy().reshape(2, 2)
+                if np.max(np.abs(right @ left - np.eye(2))) < 32 * np.finfo(float).eps:
+                    stack.pop()
+                    continue
+        stack.append(op)
+    return stack
+
+
+class _OracleGroup:
+    """A group sampler. Leading outputs are chosen only after the joint draw."""
 
     def __init__(self, ops):
         state = {0: (1, 0)}
@@ -732,11 +866,12 @@ class _Leaders:
         num = den = 1
         n = 1 + max((q for _, qs, _ in ops for q in qs), default=-1)
         self.basis = None
+        ops = _reduce_operations(ops)
         prefix, tail = _final_rotations(ops, n)
         for idx, (name, qs, params) in enumerate((*prefix, *tail)):
             if idx == len(prefix):
                 mixing = sum(len(_matrix(g, p, 1)[0][0]) > 1 for g, _, p in tail)
-                capacity = _PROJECTED_TERMS if self.projected else _WORKING_TERMS
+                capacity = _WORKING_TERMS
                 if (n >= capacity.bit_length() and
                         (mixing >= capacity.bit_length() or len(state) << mixing > capacity)):
                     break
@@ -759,46 +894,26 @@ class _Leaders:
                     u, v = merged.get(dest, (0, 0))
                     merged[dest] = u + r*x - i*y, v + r*y + i*x
             state = {word: z for word, z in merged.items() if z != (0, 0)}
-            if len(state) > (_PROJECTED_TERMS if self.projected else _WORKING_TERMS):
+            if len(state) > _WORKING_TERMS:
                 self.projected = True
-                ranked = _select_leaders(((-(x*x + y*y), w, x, y)
-                                          for w, (x, y) in state.items()), _PROJECTED_TERMS)
-                state = {w: (x, y) for _, w, x, y in ranked}
-            if not self.projected:
-                num *= a
-                den *= b
-            else:
-                # The common scale cancels on normalization. Keep enough guard
-                # bits for interference without growing with the circuit depth.
-                shift = max(abs(t).bit_length() for z in state.values() for t in z) - 128
-                if shift > 0:
-                    def shrink(t):
-                        return t >> shift if t >= 0 else -((-t) >> shift)
-                    state = {word: (shrink(x), shrink(y)) for word, (x, y) in state.items()
-                             if abs(x) >> shift or abs(y) >> shift}
-        if self.projected:
-            norm2 = sum(x*x + y*y for x, y in state.values())
-            num, den = (norm2 ** -0.5).as_integer_ratio()
+                self.basis = _PathPopulation(n, state, prefix[idx+1:], tail)
+                return
+            num *= a
+            den *= b
         if tail:
             self.basis = _FinalBasis(n, tail, state, num, den)
-            state, num, den, uncertain = self.basis.leaders()
-            self.projected |= uncertain
-        self.layout = _Layout([], num, den, 0, 0, 0, (), 0, 0)
-        self.state = state
-        self.total = None
-        self.ranking = _select_leaders(((-(x*x + y*y), word, x, y)
-                                         for word, (x, y) in state.items()), WID_LEADERS)
+            return
+        keys = sorted(state)
+        self.words = _bits_for_words(keys, n)
+        self.amplitudes = np.array([complex(state[w][0]*num/den, state[w][1]*num/den)
+                                    for w in keys])
+        self.cdf = np.cumsum(np.abs(self.amplitudes)**2)
 
-    def strongest(self, limit):
-        yield from self.ranking[:limit]
-
-    def __getitem__(self, word):
-        x, y = self.state.get(word, (0, 0))
-        return complex(x * self.layout.num / self.layout.den, y * self.layout.num / self.layout.den)
-
-    def items(self):
-        for word in sorted(self.state):
-            yield word, self[word]
+    def draw(self, rng, first):
+        if self.basis is not None:
+            return self.basis.draw(rng, first)
+        indices = np.searchsorted(self.cdf, first * self.cdf[-1], side="right")
+        return self.words[indices], self.amplitudes[indices]
 
 
 def leader_factors(circuit):
@@ -809,6 +924,6 @@ def leader_factors(circuit):
     for wires, ops in groups:
         key = tuple(ops)
         if key not in leaders:
-            leaders[key] = _Leaders(ops)
+            leaders[key] = _OracleGroup(ops)
         factors.append((wires, leaders[key]))
     return factors

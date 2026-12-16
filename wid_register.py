@@ -68,13 +68,14 @@ def _unpack(register, tag):
 
 def encode_run(qasm: str, shots: int = 1024, seed: int = 42, top: int = 16, *,
                top_only: bool = False) -> int:
-    """Encode a shot request, or use a zero-shot record for direct probability ranking."""
+    """Top-only runs use the shots as a search budget and omit their raw rows."""
     shots, seed, top = map(index, (shots, seed, top))
-    if top_only:
-        shots, seed = 0, 0
     if not isinstance(qasm, str) or not qasm.strip() or (not top_only and shots < 1) or top < 1:
         raise ValueError("Expected OpenQASM text and positive shots and top")
-    data = json.dumps([qasm, shots, seed, top], ensure_ascii=False).encode("utf-8")
+    if shots < 0:
+        raise ValueError("The number of draws cannot be negative")
+    fields = [qasm, 0, seed, top, shots or 4096] if top_only else [qasm, shots, seed, top]
+    data = json.dumps(fields, ensure_ascii=False).encode("utf-8")
     return _pack(_START, data)
 
 
@@ -140,7 +141,7 @@ class WidOracle:
     @cached_property
     def _dimensions(self):
         source = self.at_tick(0).register
-        qasm, shots, _, top = json.loads(_unpack(source, _START))
+        qasm, shots, _, top, draws = _request(source)
         if (not isinstance(qasm, str) or type(shots) is not int or type(top) is not int
                 or shots < 0 or top < 1):
             raise ValueError("Invalid Wid request")
@@ -149,8 +150,7 @@ class WidOracle:
         n = sum(map(int, declarations))
         if not n or any(int(size) == 0 for size in declarations):
             raise ValueError("Expected positive qreg widths")
-        # The probability ranking is independent of the number of draws.
-        slots = top
+        slots = min(top, draws)
         if n < slots.bit_length():
             slots = 1 << n
         return n, shots, slots
@@ -198,22 +198,19 @@ class WidOracle:
         return execute_run(self.at_tick(0).register, rank_shots=True)
 
     def invoke(self, *, progress=None):
-        """Rank final probabilities before any draws and hand off one integer."""
-        from .wid_jump import WID_LEADERS, leader_factors
+        """Draw the circuit, rank distinct outputs and hand off one integer."""
+        from .wid_jump import leader_factors
 
         if self.tick:
             raise ValueError("Invoke the Wid oracle at tick zero")
         source = self.register
-        circuit, n, shots, seed, top, _ = _program(source, None)
+        circuit, n, shots, seed, top, _, draws = _program(source, None)
         gates = _take_suffix(circuit)
         factors = leader_factors(circuit)
         del circuit
-        limit = min(top, WID_LEADERS)
-        ranking = _rank_outputs(factors, gates, n, limit)
-        projected = any(view.projected for _, view in factors)
-        value = _readout(factors, gates, n, shots, seed, limit, self.input_bits // 8,
-                         source, projected=projected, ranking=ranking)
-        del factors, gates, ranking
+        value = _sample_ranked(factors, gates, n, shots, seed, top, draws,
+                               self.input_bits // 8, source)
+        del factors, gates
         # A shot archive already has a source field. Only the ranked form
         # needs a temporary clock field, removed on export.
         yield value if shots else (value << self.input_bits) | source
@@ -414,15 +411,25 @@ def _draw_digits(readout, bits, wires, uniforms):
     bits[np.ix_(order[first:], wires)] = row
 
 
+def _request(register):
+    qasm, shots, seed, top, *extra = json.loads(_unpack(register, _START))
+    # Older top-only inputs did not include a search budget.
+    draws = extra[0] if extra else shots or 4096
+    if (not isinstance(qasm, str) or any(type(x) is not int for x in (shots, seed, top, draws))
+            or shots < 0 or top < 1 or draws < 1 or len(extra) > 1 or (shots and extra)):
+        raise ValueError("Invalid Wid request")
+    return qasm, shots, seed, top, draws
+
+
 def _program(register, workspace_mib):
-    qasm, shots, seed, top = json.loads(_unpack(register, _START))
+    qasm, shots, seed, top, draws = _request(register)
     circuit, n = circuit_from_qasm(qasm)
     if circuit.qasm_mid_measurement:
         raise ValueError("Wid Step requires terminal measurements")
     size_mib = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
     if size_mib < 1:
         raise ValueError("Wid Step workspace must be a positive number of MiB")
-    return circuit, n, shots, seed, top, size_mib << 20
+    return circuit, n, shots, seed, top, size_mib << 20, draws
 
 
 def execute_run(register: int, *, workspace_mib=None, progress_cb=None, sample_progress_cb=None,
@@ -432,59 +439,101 @@ def execute_run(register: int, *, workspace_mib=None, progress_cb=None, sample_p
     if _tag(register) in _RECORDS:
         _unpack(register, _tag(register))
         return register
-    from .wid_jump import WID_LEADERS, jump_factors
+    from .wid_jump import jump_factors
 
-    circuit, n, shots, seed, top, budget = _program(register, workspace_mib)
+    circuit, n, shots, seed, top, budget, draws = _program(register, workspace_mib)
     gate_count = circuit.primitive_count
     gates = _take_suffix(circuit)
     factors = jump_factors(circuit, budget, progress_cb, gate_cb, ranked=shots == 0 or rank_shots)
     del circuit
     size = (register.bit_length() + 7) // 8
     address = advance(8 * size, register, -1)
-    ranking = _rank_outputs(factors, gates, n, min(top, WID_LEADERS)) if rank_shots else None
+    if rank_shots:
+        return _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, reference=True)
     return _readout(factors, gates, n, shots, seed, top, size, address,
-                    gate_count, sample_progress_cb, counts_cb, ranking=ranking)
+                    gate_count, sample_progress_cb, counts_cb)
 
 
-def _rank_outputs(factors, gates, n, limit):
-    """Return the strongest final words and complex amplitudes in probability order."""
-    from .wid_jump import strongest_products
+def _rank_outputs(candidates, n, limit):
+    """Deduplicate final draws before choosing the strongest sampled words."""
+    from .wid_jump import _select_leaders
 
-    ranked = strongest_products(factors, n, limit)
-    if not ranked:
-        raise FloatingPointError("The Wid register contains no nonzero amplitudes")
-    # Reversible output gates are a bijection and preserve every probability.
+    # Preserve the original Born amplitudes, even when the winning rows
+    # account for only a tiny fraction of the full distribution.
+    rows = [(-abs(amp), word, amp) for word, amp in candidates.items()]
+    if not rows:
+        raise FloatingPointError("Wid drew no nonzero outputs")
+    best = _select_leaders(rows, limit)
     stride = (n + 7) // 8
-    packed = b"".join(word.to_bytes(stride, "big") for word, _ in ranked)
-    rows = np.unpackbits(np.frombuffer(packed, np.uint8).reshape(-1, stride), axis=1)[:, -n:]
-    amps = np.asarray([amp for _, amp in ranked], dtype=">c16")
-    if gates:
-        _apply_suffix(rows, gates)
-        phases = _apply_suffix(rows.copy(), gates, backward=True)
-        amps *= np.exp((0.25j * np.pi) * (phases % 8))
-    # Sorting magnitudes also orders probabilities without underflow from
-    # squaring a very small amplitude. Preserve the tie order of the merge.
-    order = sorted(range(len(amps)), key=lambda i: -abs(complex(amps[i])))
-    return np.packbits(rows[order], axis=1, bitorder="big").tobytes(), amps[order]
+    words = b"".join(word.to_bytes(stride, "big") for _, word, _ in best)
+    return words, np.array([amp for _, _, amp in best], dtype=">c16")
+
+
+def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *, reference=False):
+    """Draw from the joint output distribution, then rank complete bitstrings."""
+    from .wid_jump import WID_LEADERS
+
+    rng = np.random.default_rng(seed % (1 << 64))
+    projected = not reference and any(group.projected for _, group in factors)
+    archive = bytearray()
+    candidates = {}
+    batch = min(4096, max(1, (1 << 22) // max(n, 1)))
+    for start in range(0, draws, batch):
+        rows = min(batch, draws - start)
+        bits = np.zeros((rows, n), np.uint8)
+        amps = np.ones(rows, complex)
+        uniforms = rng.random((rows, len(factors)))
+        for j, (wires, group) in enumerate(factors):
+            if not wires:
+                continue
+            if reference:
+                _draw_digits(group, bits, wires, uniforms[:, j])
+                packed = np.packbits(bits[:, wires], axis=1)
+                amps *= [group[int.from_bytes(w, "big") >> (-len(wires) % 8)] for w in packed]
+            else:
+                local, values = group.draw(rng, uniforms[:, j])
+                bits[:, wires] = local
+                amps *= values
+        if gates:
+            _apply_suffix(bits, gates)
+            phases = _apply_suffix(bits.copy(), gates, backward=True)
+            amps *= np.exp((0.25j * np.pi) * (phases % 8))
+        packed = np.packbits(bits, axis=1)
+        if shots:
+            archive.extend(packed.tobytes())
+        for row, amp in zip(packed, amps):
+            candidates.setdefault(int.from_bytes(row, "big"), complex(amp))
+    words, amps = _rank_outputs(candidates, n, min(top, WID_LEADERS))
+    if not shots:
+        return _ranked_record(n, words, amps, projected=projected)
+    payload = _ARCHIVE_LAYOUT.pack(size, n, len(amps)) + words + amps.tobytes()
+    return _pack(_PROJECTED_RANKED_SHOTS if projected else _RANKED_SHOTS,
+                 payload + archive + address.to_bytes(size, "big"))
 
 
 def _readout(factors, gates, n, shots, seed, top, size, address,
-             gate_count=0, sample_progress_cb=None, counts_cb=None, *, projected=False, ranking=None):
-    """Store the oracle ranking as supplied. The explicit reference retains its shot format."""
+             gate_count=0, sample_progress_cb=None, counts_cb=None, *, projected=False):
+    """Read probability leaders directly or generate the requested seeded shots."""
     if shots == 0:
-        words, amps = ranking if ranking is not None else _rank_outputs(factors, gates, n, top)
-        return _ranked_record(n, words, amps, projected=projected)
+        from .wid_jump import strongest_products
+        ranked = strongest_products(factors, n, top)
+        if not ranked:
+            raise FloatingPointError("The Wid register contains no nonzero amplitudes")
+        # A reversible suffix bijectively maps words and preserves all magnitudes.
+        # Transform only the winners and keep their original (unnormalized) phases.
+        stride = (n + 7) // 8
+        packed = b"".join(word.to_bytes(stride, "big") for word, _ in ranked)
+        rows = np.unpackbits(np.frombuffer(packed, np.uint8).reshape(-1, stride), axis=1)[:, -n:]
+        amps = np.asarray([amp for _, amp in ranked], dtype=">c16")
+        if gates:
+            _apply_suffix(rows, gates)
+            phases = _apply_suffix(rows.copy(), gates, backward=True)
+            amps *= np.exp((0.25j * np.pi) * (phases % 8))
+        return _ranked_record(n, np.packbits(rows, axis=1, bitorder="big").tobytes(), amps, projected=projected)
 
-    if ranking is not None:
-        words, amps = ranking
-        data = bytearray(8)
-        data.extend(_ARCHIVE_LAYOUT.pack(size, n, len(amps)))
-        data.extend(words)
-        data.extend(amps.tobytes())
-    else:
-        data = bytearray(8 + _LAYOUT.size)
+    data = bytearray(8 + _LAYOUT.size)
     rng = np.random.default_rng(seed % (1 << 64))
-    observed = Counter() if ranking is None or counts_cb is not None else None
+    observed = Counter()
     if sample_progress_cb:
         sample_progress_cb(0, shots)
     # Preserve shot-major seeded draws while bounding the random buffer.
@@ -494,26 +543,16 @@ def _readout(factors, gates, n, shots, seed, top, size, address,
         bits = np.zeros((rows, n), np.uint8)
         uniforms = rng.random((rows, len(factors)))
         for j, (wires, readout) in enumerate(factors):
-            if getattr(readout, "basis", None) is not None:
-                bits[:, wires] = readout.basis.draw(rng, uniforms[:, j])
-            elif wires:
+            if wires:
                 _draw_digits(readout, bits, wires, uniforms[:, j])
         del uniforms
         if gates:
             _apply_suffix(bits, gates)
-        if observed is not None:
-            observed.update(_counts_from_bits(bits))
+        observed.update(_counts_from_bits(bits))
         data.extend(memoryview(np.packbits(bits, axis=1, bitorder="big")).cast("B"))
         del bits
         if sample_progress_cb:
             sample_progress_cb(start + rows, shots)
-    if ranking is not None:
-        if counts_cb is not None:
-            counts_cb(n, gate_count, dict(observed.most_common()))
-        data.extend(address.to_bytes(size, "big"))
-        data[:4] = _PROJECTED_RANKED_SHOTS if projected else _RANKED_SHOTS
-        struct.pack_into(">I", data, 4, crc32(memoryview(data)[8:]))
-        return int.from_bytes(data, "big")
     counts = dict(sorted(observed.items(), key=lambda item: (-item[1], item[0])))
     del observed
     if counts_cb is not None:

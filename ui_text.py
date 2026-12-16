@@ -4,8 +4,9 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Exact sampling uses circuit gates at temperature 1 and shows amplitudes for the top states. "
-    "The Wid Step oracle ranks up to 16 outcomes by probability before drawing shots. A ranked outcome can have zero shots. When intermediate terms are pruned, the ranking and amplitudes can be approximate. "
-    "Top states only stores up to 16 leading amplitudes without generating shots. "
+    "Wid Step uses Shots and Seed to sample the circuit, then ranks distinct sampled outcomes by probability. "
+    "Top states only stores up to 16 of them without saving individual shots. "
+    "Wide circuits may use approximate path sampling. A finite sample can miss the true leaders. "
     "Paste a completed 0x register to display its stored results. "
     "Wide sums stream and can take exponential time. "
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
@@ -61,7 +62,7 @@ ZH_CN = {
     "Triple · Sign sampling": "Triple · 符号采样",
     "Wid Step": "Wid 步进",
     "Top states only": "仅显示概率最高的态",
-    "Wid Step · Highest probabilities · No shots": "Wid 步进 · 概率最高的态 · 未采样",
+    "Wid Step · Ranked samples · Top states only": "Wid 步进 · 按概率排序的样本 · 仅保存入选态",
     "{:,} ranked states": "按概率排序的 {:,} 个态",
     "{:,} qubits · {:,} ranked states · {:.1f} ms": "{:,} 个量子比特 · 按概率排序的 {:,} 个态 · {:.1f} 毫秒",
     "Born probabilities": "玻恩概率",
@@ -69,8 +70,8 @@ ZH_CN = {
     "Copied Wid register as hexadecimal": "已将 Wid 寄存器复制为十六进制数",
     "Reading Wid register…": "正在读取 Wid 寄存器…",
     "Computing Wid Step…": "正在计算 Wid 步进…",
-    "Wid Step · Approximate · Ranked by estimated probability":
-        "Wid 步进 · 近似结果 · 按估算概率排序",
+    "Wid Step · Approximate · Samples ranked by estimated probability":
+        "Wid 步进 · 近似结果 · 样本按估算概率排序",
     "Estimated amplitude": "估算振幅",
     "Estimated phase": "估算相位",
     "Estimated probabilities": "估算概率",
@@ -80,7 +81,7 @@ ZH_CN = {
     "Wid · Virtual tick 2^{:,} − 1 · {}": "Wid · 虚拟时刻 2^{:,} − 1 · {}",
     "No shots or amplitudes are stored at this position.":
         "此位置未存储测量结果或振幅。",
-    "Wid Step · Ranked by probability · Stored shots": "Wid 步进 · 按概率排序 · 已存储测量结果",
+    "Wid Step · Samples ranked by probability": "Wid 步进 · 样本按概率排序",
     "{:,} qubits · {:,} stored shots · {:.1f} ms": "{:,} 个量子比特 · 已存储 {:,} 次测量 · {:.1f} 毫秒",
     "▶ Run Wid Step": "▶ 运行 Wid 步进",
     "Wid Step failed. {}": "Wid 步进失败。{}",
@@ -96,8 +97,8 @@ ZH_CN = {
     "Sign sampling unavailable · Using local moments": "符号采样不可用 · 使用局部矩",
     SAMPLING_TIP: (
         "精确采样使用电路门，温度须为 1，显示采样次数最多的基态的振幅。"
-        "Wid 步进在采样前按概率排列最多 16 个态。入选的态可能未被采样。中间项被截断时，排名和振幅可能是近似值。"
-        "“仅显示概率最高的态”直接保存最多 16 个振幅，不进行采样。"
+        "Wid 步进按指定采样次数和随机种子采样，再按概率对不同的样本排序。"
+        "“仅显示概率最高的态”最多保存 16 个入选态及其振幅，不保存每次采样的结果。宽电路可能采用近似路径采样。有限次采样可能遗漏概率最高的态。"
         "粘贴已完成的 0x 寄存器即可显示已存储的结果。"
         "大规模求和采用流式处理，耗时可能呈指数增长。"
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"

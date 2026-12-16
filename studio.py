@@ -465,7 +465,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.wid_copy.setVisible(wid)
         self.wid_top.setVisible(wid)
         for field in (self.fields[0], self.fields[3]):
-            field.setEnabled(not self.busy and not (wid and self.wid_top.isChecked()))
+            field.setEnabled(not self.busy)
         self.wid_copy.setEnabled(self._wid_value is not None and not self.busy)
         if not self.busy:
             self.run_button.setEnabled(wid or self.sim is not None)
@@ -1094,9 +1094,6 @@ class Studio(W.QMainWindow, _StudioJobs):
             widget.setEnabled(not kind)
         self.editor.setReadOnly(bool(kind))
         mode = tuple(SAMPLING_MODES.values())[self.sampling.currentIndex()]
-        if mode == "wid" and self.wid_top.isChecked():
-            self.fields[0].setEnabled(False)
-            self.fields[3].setEnabled(False)
         self.run_button.setEnabled(not kind and (self.sim is not None or mode == "wid"))
         self.wid_copy.setEnabled(not kind and self._wid_value is not None)
         self.ui.bind(self.run_button.setText,
@@ -1127,9 +1124,6 @@ class Studio(W.QMainWindow, _StudioJobs):
             return
         values = []
         for field, cast in zip(self.fields, (int, int, float, int)):
-            if wid and self.wid_top.isChecked() and field in (self.fields[0], self.fields[3]):
-                values.append(0)
-                continue
             try:
                 value = cast(field.text())
                 if cast is float and not math.isfinite(value):
@@ -1162,6 +1156,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             triple_moments=order,
             neural_amplitudes=not wid and self.neural_amps.isChecked(),
             one_shot=not wid and self.one_shot.isChecked(),
+            wid_top_only=wid and self.wid_top.isChecked(),
         )
 
     def _progress(self, payload, sampling=False):

@@ -272,7 +272,7 @@ class _StudioJobs:
             summary = Message("Wid · Virtual tick 2^{:,} − 1 · {}", oracle.clock_bits, preview)
         self.q.put(("wid_position", (value, width, summary, note)))
 
-    def _read_wid(self, text, shots, seed, top):
+    def _read_wid(self, text, shots, seed, top, *, top_only=False):
         """Jump a submitted request or reopen the stored readout."""
         from .wid_register import encode_run
 
@@ -280,14 +280,14 @@ class _StudioJobs:
         if text.lstrip().startswith(("0x", "0X")):
             source = int(text.strip(), 16)
         else:
-            source = encode_run(text, shots, seed, top, top_only=shots == 0)
+            source = encode_run(text, shots, seed, top, top_only=top_only or shots == 0)
         value, result = LLMQuantumSimulator.wid_step(source, on_raw=self._raw_wid)
         if result is None:
             return
-        note = ("Wid Step · Highest probabilities · No shots" if result.top_only
-                else "Wid Step · Ranked by probability · Stored shots")
+        note = ("Wid Step · Ranked samples · Top states only" if result.top_only
+                else "Wid Step · Samples ranked by probability")
         if result.projected:
-            note = "Wid Step · Approximate · Ranked by estimated probability"
+            note = "Wid Step · Approximate · Samples ranked by estimated probability"
         self.q.put(("result", dict(
             n=len(next(iter(result.amplitudes))), gates=0, shots=len(result.shots), top=result.top,
             counts=result.counts, exact_amp_map=result.amplitudes, wid_register=value,
@@ -427,14 +427,14 @@ class _StudioJobs:
         threading.Thread(target=work, daemon=True).start()
 
     def _start_execution(self, qasm, sim, ck, shots, temp, seed, top, compare,
-                         triple_moments=None, *, neural_amplitudes=False, one_shot=False):
+                         triple_moments=None, *, neural_amplitudes=False, one_shot=False, wid_top_only=False):
         stop = self._stop_amplitudes = threading.Event()
 
         def work() -> None:
             sampling = False
             try:
                 if triple_moments == "wid":
-                    self._read_wid(qasm, shots, seed, top)
+                    self._read_wid(qasm, shots, seed, top, top_only=wid_top_only)
                     return
                 t0 = time.perf_counter()
                 self.q.put(("status", "Parsing OpenQASM 2.0 ..."))
@@ -867,8 +867,7 @@ class _StudioJobs:
 
         # Combine top sampled outcomes and top exact/LLM outcomes if n <= 12
         seen: list[str] = []
-        # A Wid archive already contains the oracle's ordered rows, including
-        # any leaders that happened to receive zero shots.
+        # The oracle already sorted the sampled candidates before packing.
         ranked = res.get("top_only") or res.get("triple_moments") == "wid"
         for b in (res["exact_amp_map"] if ranked else counts):
             seen.append(b)
@@ -1535,7 +1534,7 @@ class SMQLLMGuiApp(_StudioJobs):
         else:
             self.wid_options.grid_remove()
         for entry in self.shot_fields:
-            entry.configure(state="disabled" if wid and self.var_wid_top.get() else "normal")
+            entry.configure(state="disabled" if self.busy else "normal")
         if wid and self._wid_temp is None:
             self._wid_temp = self.var_temp.get()
             self.var_temp.set("1.0")
@@ -1629,11 +1628,11 @@ class SMQLLMGuiApp(_StudioJobs):
             self.init_fresh_model(silent=True)
         try:
             top_only = wid and self.var_wid_top.get()
-            shots = 0 if top_only else int(self.var_shots.get())
+            shots = int(self.var_shots.get())
             temp = float(self.var_temp.get())
-            seed = 0 if top_only else int(self.var_seed.get())
+            seed = int(self.var_seed.get())
             top = max(1, int(self.var_top.get()))
-            if not top_only and shots < 1:
+            if shots < 1:
                 raise ValueError
         except ValueError:
             messagebox.showerror(
@@ -1656,7 +1655,7 @@ class SMQLLMGuiApp(_StudioJobs):
 
         self._start_execution(qasm, sim, ck, shots, temp, seed, top, compare, triple_moments=order,
                               neural_amplitudes=not wid and self.var_neural_amps.get(),
-                              one_shot=not wid and self.var_one_shot.get())
+                              one_shot=not wid and self.var_one_shot.get(), wid_top_only=top_only)
 
     # ------------------------------------------------------------------ Polling & Display
     def _poll(self) -> None:
