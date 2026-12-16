@@ -566,15 +566,15 @@ def execute_run(register: int, *, workspace_mib=None, progress_cb=None, sample_p
 
 
 def _rank_outputs(candidates, n, limit):
-    """Deduplicate final draws before choosing the strongest sampled words."""
-    from .wid_jump import _select_leaders
+    """Choose the strongest distinct words from sparse or sampled outputs."""
+    from .wid_jump import WID_LEADERS, _select_leaders
 
     # Preserve the original Born amplitudes, even when the winning rows
     # account for only a tiny fraction of the full distribution.
     rows = [(-abs(amp), word, amp) for word, amp in candidates.items()]
     if not rows:
         raise FloatingPointError("Wid drew no nonzero outputs")
-    best = _select_leaders(rows, limit)
+    best = _select_leaders(rows, min(limit, WID_LEADERS))
     stride = (n + 7) // 8
     words = b"".join(word.to_bytes(stride, "big") for _, word, _ in best)
     return words, np.array([amp for _, _, amp in best], dtype=">c16")
@@ -606,9 +606,41 @@ def _probable_half_cutoff(bits, magnitudes):
     return ordered[rank] if rank < len(ordered) else 0.
 
 
+def _sparse_ranking(factors, gates, n, top):
+    """Rank the complete sparse support when it fits in one readout batch."""
+    count = 1
+    for _, group in factors:
+        if group.basis is not None or group.projected:
+            return None
+        count *= len(group.words)
+        if count > _draw_batch(n):
+            return None
+
+    # Group indices are mixed-radix digits. Scatter into the original wire
+    # positions, leaving any untouched wires in |0> before the output gates.
+    index = np.arange(count)
+    bits = np.zeros((count, n), np.uint8)
+    amps = np.ones(count, complex)
+    for wires, group in factors:
+        index, local = np.divmod(index, len(group.words))
+        bits[:, wires] = group.words[local]
+        amps *= group.amplitudes[local]
+    if gates:
+        amps *= _apply_suffix(bits, gates, with_phase=True)
+    candidates = {int.from_bytes(row, "big"): complex(amp)
+                  for row, amp in zip(np.packbits(bits, axis=1), amps)}
+    words, values = _rank_outputs(candidates, n, top)
+    return _ranked_record(n, words, values)
+
+
 def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *, packed_digits):
     """Reconstruct the oracle record from packed digits or bounded group distributions."""
     from .wid_jump import _bits_for_words, _draw_indices, _PackedRows, _PathPopulation
+
+    if not shots and not packed_digits:
+        ranking = _sparse_ranking(factors, gates, n, top)
+        if ranking is not None:
+            return ranking
 
     # Equal programs share digits, but every group has its own RNG column.
     tables = {}
@@ -714,9 +746,7 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
 
 
 def _finish_ranked(candidates, archive, n, top, size, address, *, projected, probable_half=False):
-    from .wid_jump import WID_LEADERS
-
-    words, amps = _rank_outputs(candidates, n, min(top, WID_LEADERS))
+    words, amps = _rank_outputs(candidates, n, top)
     # Only final serialization needs the clock. Even a very short run
     # must publish its early position before handing off the answers.
     if callable(address):

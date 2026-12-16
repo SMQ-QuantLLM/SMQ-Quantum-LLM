@@ -575,6 +575,28 @@ def strongest_products(factors, n, limit):
     return [(word, complex(a * num / den, b * num / den)) for _, word, a, b in best]
 
 
+def _row_threshold(n):
+    """Occupancy at which a group may switch from sparse to coherent rows."""
+    return min(_WORKING_TERMS + 1, max(512, 1 << n))
+
+
+def _sparse_program_fits(layouts, refs):
+    """Bound the joint support before allocating a wide transition integer."""
+    bound = 1
+    for wires, index in refs:
+        # Count repeated groups separately. Permutations and diagonal gates
+        # preserve the bound, and coincident destinations can only lower it.
+        local = 1
+        threshold = _row_threshold(len(wires))
+        for section in layouts[index].sections:
+            for _, _, columns in section.gates:
+                local *= max(map(len, columns))
+                if local >= threshold or bound * local > _WORKING_TERMS:
+                    return False
+        bound *= local
+    return True
+
+
 def _factor_program(circuit, budget, progress_cb, gate_cb, clock_bits, ranked, *, seeded=False):
     """Compile the transition polynomial, without inverting or reading it."""
     groups = _groups(circuit, progress_cb, gate_cb, ranked=ranked or seeded)
@@ -592,6 +614,12 @@ def _factor_program(circuit, budget, progress_cb, gate_cb, clock_bits, ranked, *
             layouts.append(_layout(ops, len(wires), budget))
         refs.append((wires, keys[key]))
     del groups, keys
+    # A sparse ket can be much smaller than the section and phase tags in
+    # the coupled integer. Use the oracle's exact sparse sums in that case.
+    # Seeded archives already passed the per-group check in _seeded_program.
+    if clock_bits and any(layout.unit * layout.phases > _WORKING_TERMS for layout in layouts):
+        if seeded or _sparse_program_fits(layouts, refs):
+            return None
     register, width, bits, stride, band, radix = _pack(layouts, budget, clock_bits=clock_bits)
     depths = [len(layout.sections) for layout in layouts]
     for layout in layouts:
@@ -1668,7 +1696,7 @@ def _seeded_program(ops, n):
     prefix, tail = _final_rotations(_oracle_program(ops, n), n)
     size = 1 << n
     capacity = _WORKING_TERMS
-    pack_at = min(capacity + 1, max(512, size))
+    pack_at = _row_threshold(n)
     bound = 1
     for name, qs, params in prefix:
         columns = _matrix(name, params, len(qs))[0]
@@ -1696,7 +1724,7 @@ class _OracleGroup:
         precision = next((dt for dt in (np.complex128, np.complex64)
                           if (dt is np.complex128 or allow_estimates)
                           and (row_bytes >> n) >= np.dtype(dt).itemsize), None)
-        pack_at = min(_WORKING_TERMS + 1, max(512, 1 << n)) if precision else None
+        pack_at = _row_threshold(n) if precision else None
         self.basis = None
         ops = _oracle_program(ops, n)
         prefix, tail = _final_rotations(ops, n)
