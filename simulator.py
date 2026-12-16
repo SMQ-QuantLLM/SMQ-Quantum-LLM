@@ -576,9 +576,10 @@ class LLMQuantumSimulator:
     def wid_step(register: int, *, on_raw=None, on_jump=None, progress=None, allow_estimates=False):
         """Publish on_jump(position, result_or_none) from the clock thread during a new run.
 
-        With allow_estimates, compatible circuits publish the complete replayable
-        integer at the jump, including seeded, ordered shots for archive requests.
-        For other runs the callback receives the clock address and None.
+        With allow_estimates, the jump publishes a replayable integer including
+        seeded, ordered shots for archive requests. Wide circuits can use bounded
+        sampling and mark approximations in result.projected. With estimates
+        disabled the callback receives the clock address and None.
         The return value is the completed record. Replay never invokes the clock.
         """
         from .wid_register import read_position

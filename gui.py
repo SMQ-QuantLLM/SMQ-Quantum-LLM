@@ -310,12 +310,8 @@ class _StudioJobs:
                 raise InterruptedError
             if early is not None:
                 raw = hex(position)
-                if early.top_only:
-                    caption = Message("Copy coupled amplitudes · {:,} states", len(early.amplitudes))
-                    note = "Wid Step · Coupled amplitudes · Top states only"
-                else:
-                    caption = Message("Copy coupled archive · {:,} shots", len(early.shots))
-                    note = "Wid Step · Coupled amplitudes and ordered shots"
+                caption = (Message("Copy Wid amplitudes · {:,} states", len(early.amplitudes))
+                           if early.top_only else Message("Copy Wid archive · {:,} shots", len(early.shots)))
             else:
                 width = (source.bit_length() + 7) // 8
                 raw = f"0x{position:0{2*width}x}"
@@ -323,7 +319,7 @@ class _StudioJobs:
                 caption = Message("Copy jump · {} · No record", preview)
             self.q.put(("wid_jump", (raw, caption)))
             if early is not None:
-                self.q.put(("result", self._wid_result(position, early, started, note)))
+                self.q.put(("result", self._wid_result(position, early, started)))
                 published = position
 
         value, result = LLMQuantumSimulator.wid_step(
@@ -335,15 +331,15 @@ class _StudioJobs:
             raise InterruptedError
         if result is None:
             return
+        self.q.put(("result", self._wid_result(value, result, started)))
+
+    @staticmethod
+    def _wid_result(value, result, started):
         if result.projected:
             note = "Wid Step · Approximate · Samples ranked by estimated probability"
         else:
             note = ("Wid Step · Top states only" if result.top_only
-                    else "Wid Step · Samples ranked by probability")
-        self.q.put(("result", self._wid_result(value, result, started, note)))
-
-    @staticmethod
-    def _wid_result(value, result, started, note):
+                    else "Wid Step · Amplitudes and ordered shots")
         return dict(
             n=len(next(iter(result.amplitudes))), gates=0, shots=len(result.shots), top=result.top,
             counts=result.counts, exact_amp_map=result.amplitudes, wid_register=value,

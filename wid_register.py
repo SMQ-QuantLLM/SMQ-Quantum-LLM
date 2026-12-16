@@ -211,16 +211,14 @@ class WidOracle:
 
         def launch():
             nonlocal clock
-            clock = start_clock(circuit, gates, n, top, budget, shots, seed)
+            clock = start_clock(circuit, gates, n, top, budget, shots, seed, draws)
 
         if start_clock and allow_estimates:
             launch()
-            _, record = clock.result()
-            if record is not None:
-                # The clock already published the complete requested format.
-                # Do not regenerate its ordered shots through the slow sampler.
-                yield record
-                return
+            # The clock publishes the requested format, including the seeded
+            # archive when requested. Never draw a second population.
+            yield clock.result()[1]
+            return
         factors = leader_factors(circuit, budget=budget, seed=seed,
                                  allow_estimates=allow_estimates, progress=progress,
                                  on_calculating=launch if start_clock and clock is None else None)
@@ -245,9 +243,9 @@ class WidOracle:
         width = origin.input_bits
         clock = None
 
-        def publish(circuit, gates, n, top, budget, shots, seed):
+        def publish(circuit, gates, n, top, budget, shots, seed, draws):
             if allow_estimates:
-                from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, coupled_factors
+                from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, coupled_factors, leader_factors
 
                 try:
                     # Reserve room for the modulus, inverse, scratch and archive.
@@ -255,17 +253,23 @@ class WidOracle:
                                               width, seeded=bool(shots))
                 except WidWorkspaceExceeded:
                     coupled = None
-                if coupled is not None:
+                if coupled is None:
+                    # A wide circuit can still supply a complete oracle record.
+                    # Preserve its conditional RNG stream and precision flag.
+                    address = wid_jump(origin.register, width=width)
+                    factors = leader_factors(circuit, budget=budget, seed=seed,
+                                             allow_estimates=True, progress=progress)
+                else:
                     address, factors = coupled
-                    if shots:
-                        record = _coupled_archive(factors, gates, n, shots, seed, top,
-                                                  width // 8, address)
-                    else:
-                        record = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
-                                          width // 8, address)
-                    if on_jump is not None:
-                        on_jump(record, read_run(record))
-                    return address, record
+                if coupled is not None and not shots:
+                    record = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
+                                      width // 8, address)
+                else:
+                    record = _seeded_record(factors, gates, n, shots, seed, top, draws,
+                                            width // 8, address, packed_digits=coupled is not None)
+                if on_jump is not None:
+                    on_jump(record, read_run(record))
+                return address, record
             position = wid_jump(origin.register, width=width)
             if on_jump is not None:
                 on_jump(*_inspect_position(position, origin, None))
@@ -569,43 +573,58 @@ def _rank_outputs(candidates, n, limit):
     return words, np.array([amp for _, _, amp in best], dtype=">c16")
 
 
-def _coupled_archive(factors, gates, n, shots, seed, top, size, address):
-    """Reconstruct ordered shots from all local digits and the submitted seed."""
+def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *, packed_digits):
+    """Reconstruct the oracle record from packed digits or bounded group distributions."""
     from .wid_jump import _bits_for_words, _draw_indices
 
     # Equal programs share digits, but every group has its own RNG column.
     tables = {}
-    for wires, digits in factors:
-        if wires and digits not in tables:
-            keys, values = zip(*digits.items())
-            amps = np.asarray(values, dtype=complex)
-            tables[digits] = (_bits_for_words(keys, len(wires)), amps, np.cumsum(np.abs(amps)**2))
+    if packed_digits:
+        for wires, digits in factors:
+            if wires and digits not in tables:
+                keys, values = zip(*digits.items())
+                amps = np.asarray(values, dtype=complex)
+                tables[digits] = (_bits_for_words(keys, len(wires)), amps, np.cumsum(np.abs(amps)**2))
 
     rng = np.random.default_rng(seed % (1 << 64))
+    projected = not packed_digits and any(group.projected for _, group in factors)
     archive = bytearray()
     candidates = {}
     stride = (n + 7) // 8
-    batch = min(65536, max(1, (1 << 22) // max(n, 1)))
-    for start in range(0, shots, batch):
-        rows = min(batch, shots - start)
+    # Conditional groups consume extra random numbers between batches.
+    # Match the oracle's boundaries and reuse the same population throughout.
+    batch = _draw_batch(n, packed_digits)
+    for start in range(0, draws, batch):
+        rows = min(batch, draws - start)
         uniforms = rng.random((rows, len(factors)))
         bits = np.zeros((rows, n), np.uint8)
         amps = np.ones(rows, complex)
-        for j, (wires, digits) in enumerate(factors):
-            if wires:
-                words, coefficients, cdf = tables[digits]
+        for j, (wires, group) in enumerate(factors):
+            if not wires:
+                continue
+            if packed_digits:
+                words, coefficients, cdf = tables[group]
                 chosen = _draw_indices(cdf, uniforms[:, j])
                 bits[:, wires] = words[chosen]
                 amps *= coefficients[chosen]
+            else:
+                local, values = group.draw(rng, uniforms[:, j])
+                bits[:, wires] = local
+                amps *= values
         if gates:
             amps *= _apply_suffix(bits, gates, with_phase=True)
         packed = np.packbits(bits, axis=1)
-        archive.extend(memoryview(packed).cast("B"))
+        if shots:
+            archive.extend(memoryview(packed).cast("B"))
         # Keep every shot in order. Only distinct final words need ranking.
         _, first = np.unique(packed if stride == 1 else packed.view(f"V{stride}"), return_index=True)
         for i in first:
             candidates.setdefault(int.from_bytes(packed[i], "big"), complex(amps[i]))
-    return _finish_ranked(candidates, archive, n, top, size, address, projected=False)
+    return _finish_ranked(candidates, archive, n, top, size, address, projected=projected)
+
+
+def _draw_batch(n, packed_digits=False):
+    return min(65536 if packed_digits else 4096, max(1, (1 << 22) // max(n, 1)))
 
 
 def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *, reference=False):
@@ -615,7 +634,7 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
     projected = not reference and any(group.projected for _, group in factors)
     archive = bytearray()
     candidates = {}
-    batch = min(4096, max(1, (1 << 22) // max(n, 1)))
+    batch = _draw_batch(n)
     for start in range(0, draws, batch):
         rows = min(batch, draws - start)
         bits = np.zeros((rows, n), np.uint8)

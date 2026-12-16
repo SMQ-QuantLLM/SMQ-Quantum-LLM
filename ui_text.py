@@ -70,10 +70,9 @@ ZH_CN = {
     "Allow estimates": "允许估算",
     "Copy jump": "复制跳转值",
     "Copy jump · {} · No record": "复制跳转值 · {} · 无记录",
-    "Copy coupled amplitudes · {:,} states": "复制耦合振幅 · {:,} 个基态",
-    "Copy coupled archive · {:,} shots": "复制耦合存档 · {:,} 次采样",
-    "Wid Step · Coupled amplitudes and ordered shots": "Wid 步进 · 耦合振幅及按顺序保存的采样结果",
-    "Wid Step · Coupled amplitudes · Top states only": "Wid 步进 · 耦合振幅 · 仅显示概率最高的态",
+    "Copy Wid amplitudes · {:,} states": "复制 Wid 振幅 · {:,} 个基态",
+    "Copy Wid archive · {:,} shots": "复制 Wid 存档 · {:,} 次采样",
+    "Wid Step · Amplitudes and ordered shots": "Wid 步进 · 振幅及按顺序保存的采样结果",
     "Wid Step · Top states only": "Wid 步进 · 仅显示概率最高的态",
     "Wid Step · Full interference · Gate {:,} of {:,}":
         "Wid 步进 · 完整干涉求和 · 第 {:,} 个门，共 {:,} 个门",
