@@ -226,6 +226,27 @@ SAMPLING_MODES = {
 }
 
 
+def _comparison_probs(qc, n, bit_order):
+    """Independent unitary reference for Studio's small, highly connected grids."""
+    from .gates import gate_1q, gate_2q, iter_gate_ops
+
+    # Compare is explicitly enabled and the caller has checked n <= 20.
+    # Apply ideal matrices to axes directly, avoiding per-swap factorizations.
+    psi = np.zeros((2,) * n, dtype=complex)
+    psi.flat[0] = 1.
+    for name, wires, params in iter_gate_ops(qc, n):
+        if len(wires) not in (1, 2) or len(set(wires)) != len(wires):
+            return teacher_probs(qc, n, None, bit_order=bit_order)
+        gate = gate_1q if len(wires) == 1 else gate_2q
+        matrix = gate({"U": "U3", "ID": "I"}.get(name, name), params).numpy()
+        axes = tuple(range(len(wires)))
+        rows = np.moveaxis(psi, wires, axes).reshape(1 << len(wires), -1)
+        out = np.einsum("ij,jk->ik", matrix.reshape(len(rows), -1), rows)
+        psi = np.moveaxis(out.reshape(psi.shape), axes, wires)
+    probs = abs(psi.T if bit_order == "little" else psi).ravel() ** 2
+    return probs / probs.sum()
+
+
 class _StudioJobs:
     """GUI tasks shared by the desktop and compatibility views.
 
@@ -574,7 +595,7 @@ class _StudioJobs:
                                 details.append(Message(
                                     "Triple learned sign corrections · Peak width {} · Amplitude accuracy unknown",
                                     info["correction_width"]))
-                            elif "fit_error" in info:
+                            elif "fit_error" in info and not (parity and len(qr) == len(registers)):
                                 details.append(Message("Triple parity sum · Max per-register operator error bound {:.3g}",
                                                        info["fit_error"]))
                             elif "amplitude_error_bound" in info:
@@ -678,7 +699,11 @@ class _StudioJobs:
                         fidelity = float(np.sqrt(exact_probs_full * llm_probs_full).sum()) ** 2
                         amp_fidelity = float(abs(np.vdot(exact_amps_full, llm_amps)) ** 2)
                     elif n <= 20:
-                        exact_probs_full = teacher_probs(qc, n, None, bit_order=bit_order)
+                        if any(getattr(local[1], "_standard", None) is not None
+                               for _, local in register_states(state)):
+                            exact_probs_full = _comparison_probs(qc, n, bit_order)
+                        else:
+                            exact_probs_full = teacher_probs(qc, n, None, bit_order=bit_order)
                     else:
                         compare_note = Message("exact statevector skipped (n={} > 20)", n)
 

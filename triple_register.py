@@ -80,9 +80,9 @@ class TripleRegister(TensorRegister):
     @property
     def readout_batch(self):
         if self.geometry.plan is None:
-            if self._standard is None and self._readout_stream is not None:
+            if self._standard is None and self.predicted_stream is not None:
                 from .triple_householder import standard_columns
-                self._standard = standard_columns(self.geometry, self._readout_stream,
+                self._standard = standard_columns(self.geometry, self.predicted_stream,
                                                   self.budget - self.storage)
                 if self._standard is not None:
                     self.storage += self._standard.nbytes
