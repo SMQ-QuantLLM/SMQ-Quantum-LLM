@@ -287,7 +287,7 @@ STREAM_SIMPLIFY_WINDOW = int(os.environ.get("SMQ_STREAM_SIMPLIFY_WINDOW", "16384
 class _StreamingSimplifier:
     """Incremental ``simplify_gate_ops`` with a bounded look-back window."""
 
-    __slots__ = ("window", "slots", "alive", "per_q", "next_slot")
+    __slots__ = ("window", "slots", "alive", "per_q", "next_slot", "_changed")
 
     def __init__(self, window: int = STREAM_SIMPLIFY_WINDOW) -> None:
         self.window = int(window)
@@ -295,6 +295,7 @@ class _StreamingSimplifier:
         self.alive: dict[int, None] = {}
         self.per_q: dict[int, list[int]] = {}
         self.next_slot = 0
+        self._changed = False
 
     def _clean(self, q: int) -> list[int]:
         st = self.per_q.get(q)
@@ -342,7 +343,7 @@ class _StreamingSimplifier:
                 return None
         return (candidate, kickback) if candidate is not None else None
 
-    def push(self, op) -> list:
+    def _insert(self, op) -> None:
         name, qs, ps = op
         cur = (name, tuple(qs), tuple(ps))
         qset = cur[1]
@@ -351,8 +352,9 @@ class _StreamingSimplifier:
             cand, kickback = match
             del self.alive[cand]
             del self.slots[cand]
+            self._changed = True
             if kickback:
-                return self.push(("Z" if name == "CX" else "CZ", qset[:-1], ()))
+                self._insert(("Z" if name == "CX" else "CZ", qset[:-1], ()))
         else:
             sid = self.next_slot
             self.next_slot += 1
@@ -360,9 +362,26 @@ class _StreamingSimplifier:
             self.alive[sid] = None
             for q in qset:
                 self.per_q.setdefault(int(q), []).append(sid)
+
+    def _settle(self) -> None:
+        # A cancellation can leave earlier gates adjacent, e.g. two Zs
+        # stranded by kickback. Each changed pass removes at least one
+        # primitive, even when it also inserts a control phase.
+        while self._changed:
+            self._changed = False
+            pending = self._drain()
+            primitives = (op for item in pending for op in _expand_block(item))
+            for op in _controlled_phases(_phase_blocks(primitives)):
+                self._insert(op)
+
+    def push(self, op) -> list:
+        self._insert(op)
         emit: list = []
         if self.window > 0:
             alive = self.alive
+            if len(alive) > self.window:
+                # Once emitted, a gate cannot be revisited by a later pass.
+                self._settle()
             while len(alive) > self.window:
                 oldest = next(iter(alive))
                 emit.append(self.slots.pop(oldest))
@@ -381,6 +400,10 @@ class _StreamingSimplifier:
         self.per_q = per_q
 
     def flush(self) -> list:
+        self._settle()
+        return self._drain()
+
+    def _drain(self) -> list:
         out = [self.slots[sid] for sid in self.alive]
         self.slots.clear()
         self.alive.clear()
@@ -407,7 +430,7 @@ def _controlled_phases(blocks):
 
 
 def iter_simplified_ops(ops, window: int = STREAM_SIMPLIFY_WINDOW):
-    """Cancel inverses and preserve phase kickback from controlled X gates."""
+    """Simplify to a fixed point within the live window, or globally for window=0."""
     simplifier = _StreamingSimplifier(window)
     for op in _controlled_phases(_phase_blocks(ops)):
         for item in simplifier.push(op):
