@@ -512,6 +512,41 @@ def _ranked_inverse(circuit, budget, source, clock_bits, progress):
     return address, _digit_factors(circuit, budget, progress)
 
 
+WID_LEADERS = 16
+# A fixed sparse workspace, independent of both qubit count and display limit.
+# On overflow the oracle switches to a bounded set of coherent coefficients.
+_WORKING_TERMS = 4096
+_PROJECTED_TERMS = 32
+
+
+def _select_leaders(candidates, limit, *, bound_error=0):
+    """Rank by negative probability. Spread only a tie across the cutoff.
+
+    Keeping the smallest integers in a flat band fixes all high bits to zero.
+    Break that tie by distance to the nearest already retained word. Only
+    *unfinished bounds* get a rounding allowance. Final scores never do.
+    """
+    rows = sorted(candidates)
+    if len(rows) <= limit:
+        return rows
+    cutoff = rows[limit - 1][0]
+    if rows[limit][0] > cutoff + bound_error:
+        return rows[:limit]
+    best = [row for row in rows[:limit] if row[0] < cutoff - bound_error]
+    tied = {row[1]: row for row in rows[len(best):] if row[0] <= cutoff + bound_error}
+    distance = {w: min(((w ^ row[1]).bit_count() for row in best), default=None)
+                for w in tied}
+    while len(best) < limit:
+        word = max(distance, key=distance.get) if best else next(iter(tied))
+        best.append(tied.pop(word))
+        del distance[word]
+        for other, old in distance.items():
+            d = (other ^ word).bit_count()
+            if old is None or d < old:
+                distance[other] = d
+    return sorted(best)
+
+
 def strongest_products(factors, n, limit):
     """Merge sorted probability products. Every discarded prefix already
     has at least limit better prefixes with the same possible continuations.
@@ -528,10 +563,12 @@ def strongest_products(factors, n, limit):
         positions = tuple(n - q - 1 for q in reversed(wires))
         local = [(mass, _scatter(word, positions), a, b)
                  for mass, word, a, b in readout.strongest(limit)]
-        # Both weights are negative for ascending heap order. For ties the
-        # original wire order gives a reproducible choice of basis words.
         streams = (products(prefix, local) for prefix in best)
-        best = list(islice(merge(*streams), limit))
+        if limit <= WID_LEADERS:
+            # At most 16 x 16 products, regardless of the register width.
+            best = _select_leaders((row for stream in streams for row in stream), limit)
+        else:
+            best = list(islice(merge(*streams), limit))
         num *= readout.layout.num
         den *= readout.layout.den
     return [(word, complex(a * num / den, b * num / den)) for _, word, a, b in best]
@@ -589,7 +626,101 @@ def jump_amplitudes(circuit, n, budget, progress_cb=None, gate_cb=None):
     return values
 
 
-WID_LEADERS = 16
+def _final_rotations(ops, n):
+    """Move only local gates past operations on disjoint wires."""
+    last = [-1] * n
+    for i, (_, qs, _) in enumerate(ops):
+        if len(qs) > 1:
+            for q in qs:
+                last[q] = i
+    prefix, tail = [], []
+    for i, op in enumerate(ops):
+        qs = op[1]
+        (tail if len(qs) == 1 and i > last[qs[0]] else prefix).append(op)
+    return prefix, tail
+
+
+class _FinalBasis:
+    """Finish local rotations on the retained coefficients without listing outcomes.
+
+    A column is keyed by its still unmeasured input suffix. For a given output
+    prefix all terms with the same remaining suffix must interfere before the
+    oracle can score that prefix. The number of columns never increases.
+    """
+
+    def __init__(self, n, tail, state, num, den):
+        self.initial = np.array([complex(x*num/den, y*num/den) for x, y in state.values()])
+        matrices = np.tile(np.eye(2, dtype=complex), (n, 1, 1))
+        for name, (q,), params in tail:
+            matrices[q] = gate_1q(name, params).numpy().reshape(2, 2) @ matrices[q]
+        keys = list(state)
+        self.steps = []
+        self.num = self.den = 1
+        for q, u in enumerate(matrices):
+            mask = 1 << (n - 1 - q)
+            old = {key: i for i, key in enumerate(keys)}
+            keys = sorted({key & (mask - 1) for key in keys})
+            zero = np.array([old.get(key, len(old)) for key in keys])
+            one = np.array([old.get(key | mask, len(old)) for key in keys])
+            # Scale each matrix by its largest entry. Subsequent entries are
+            # bounded by one, so the current L1 norm bounds every completion.
+            scale = float(np.max(np.abs(u)))
+            a, b = scale.as_integer_ratio()
+            self.num *= a
+            self.den *= b
+            self.steps.append((zero, one, u / scale))
+
+    @staticmethod
+    def _split(values, step):
+        zero, one, u = step
+        # The extra column is the zero coefficient for an absent predecessor.
+        source = np.empty((len(values), values.shape[1] + 1), complex)
+        source[:, :-1] = values
+        source[:, -1] = 0
+        a, b = source[:, zero], source[:, one]
+        return u[0, 0]*a + u[0, 1]*b, u[1, 0]*a + u[1, 1]*b
+
+    def leaders(self):
+        words, values = [0], self.initial[None, :]
+        excluded = 0.
+        for q, step in enumerate(self.steps):
+            joined = np.concatenate(self._split(values, step))
+            bounds = np.abs(joined).sum(axis=1)
+            rows = [(-bound, (words[i % len(words)] << 1) | (i // len(words)), i)
+                    for i, bound in enumerate(bounds) if bound > 0]
+            # Balanced rotations can differ by one ulp after evaluating pi/2.
+            # Do not let accumulated roundoff decide an unfinished prefix.
+            error = (q + 1) * 8 * np.finfo(float).eps * bounds.max() if q + 1 < len(self.steps) else 0
+            keep = _select_leaders(rows, WID_LEADERS, bound_error=error)
+            if len(keep) < len(rows):
+                chosen = {i for _, _, i in keep}
+                excluded = max(excluded, max(-v for v, _, i in rows if i not in chosen))
+            words = [word for _, word, _ in keep]
+            values = joined[[i for _, _, i in keep]]
+        # At the last bit the vectors are scalar amplitudes. Certify the
+        # ranking only when no omitted bound could displace a returned word.
+        uncertain = excluded > 0 and (len(words) < WID_LEADERS or excluded > -keep[-1][0])
+        pairs = [(float(z.real).as_integer_ratio(), float(z.imag).as_integer_ratio())
+                 for z in values[:, 0]]
+        scale = max(max(b, d) for (_, b), (_, d) in pairs)
+        state = {word: (x * (scale // b), y * (scale // d))
+                 for word, ((x, b), (y, d)) in zip(words, pairs)}
+        return state, self.num, self.den * scale, uncertain
+
+    def draw(self, rng, first):
+        """Use the same coherent columns for optional ordered shots."""
+        bits = np.empty((len(first), len(self.steps)), np.uint8)
+        values = np.broadcast_to(self.initial, (len(first), len(self.initial)))
+        for q, step in enumerate(self.steps):
+            zero, one = self._split(values, step)
+            p0 = (np.abs(zero)**2).sum(axis=1)
+            p1 = (np.abs(one)**2).sum(axis=1)
+            u = first if q == 0 else rng.random(len(first))
+            selected = u >= p0 / (p0 + p1)
+            bits[:, q] = selected
+            values = np.where(selected[:, None], one, zero)
+            values /= np.sqrt(np.where(selected, p1, p0))[:, None]
+        return bits
 
 
 class _Leaders:
@@ -600,23 +731,39 @@ class _Leaders:
         self.projected = False
         num = den = 1
         n = 1 + max((q for _, qs, _ in ops for q in qs), default=-1)
-        for name, qs, params in ops:
+        self.basis = None
+        prefix, tail = _final_rotations(ops, n)
+        for idx, (name, qs, params) in enumerate((*prefix, *tail)):
+            if idx == len(prefix):
+                mixing = sum(len(_matrix(g, p, 1)[0][0]) > 1 for g, _, p in tail)
+                capacity = _PROJECTED_TERMS if self.projected else _WORKING_TERMS
+                if (n >= capacity.bit_length() and
+                        (mixing >= capacity.bit_length() or len(state) << mixing > capacity)):
+                    break
+                tail = ()
             columns, a, b = _matrix(name, params, len(qs))
             positions = tuple(n - 1 - q for q in reversed(qs))
             mask = sum(1 << p for p in positions)
+            routes = [[(_scatter(target, positions), x, y) for target, x, y in col]
+                      for col in columns]
             # Sum all paths reaching the same word before discarding anything.
             # At most four destinations per retained input, including for
             # native CCX and CSWAP, which are permutations.
             merged = {}
             for word, (r, i) in state.items():
-                for target, x, y in columns[_gather(word, positions)]:
-                    dest = (word & ~mask) | _scatter(target, positions)
+                code = ((word >> positions[0]) & 1 if len(positions) == 1
+                        else _gather(word, positions))
+                other = word & ~mask
+                for target, x, y in routes[code]:
+                    dest = other | target
                     u, v = merged.get(dest, (0, 0))
                     merged[dest] = u + r*x - i*y, v + r*y + i*x
             state = {word: z for word, z in merged.items() if z != (0, 0)}
-            if len(state) > WID_LEADERS:
+            if len(state) > (_PROJECTED_TERMS if self.projected else _WORKING_TERMS):
                 self.projected = True
-                state = dict(nsmallest(WID_LEADERS, state.items(), key=_leader_key))
+                ranked = _select_leaders(((-(x*x + y*y), w, x, y)
+                                          for w, (x, y) in state.items()), _PROJECTED_TERMS)
+                state = {w: (x, y) for _, w, x, y in ranked}
             if not self.projected:
                 num *= a
                 den *= b
@@ -632,13 +779,18 @@ class _Leaders:
         if self.projected:
             norm2 = sum(x*x + y*y for x, y in state.values())
             num, den = (norm2 ** -0.5).as_integer_ratio()
+        if tail:
+            self.basis = _FinalBasis(n, tail, state, num, den)
+            state, num, den, uncertain = self.basis.leaders()
+            self.projected |= uncertain
         self.layout = _Layout([], num, den, 0, 0, 0, (), 0, 0)
         self.state = state
         self.total = None
+        self.ranking = _select_leaders(((-(x*x + y*y), word, x, y)
+                                         for word, (x, y) in state.items()), WID_LEADERS)
 
     def strongest(self, limit):
-        for word, (x, y) in nsmallest(limit, self.state.items(), key=_leader_key):
-            yield -(x*x + y*y), word, x, y
+        yield from self.ranking[:limit]
 
     def __getitem__(self, word):
         x, y = self.state.get(word, (0, 0))
@@ -649,14 +801,9 @@ class _Leaders:
             yield word, self[word]
 
 
-def _leader_key(item):
-    word, (x, y) = item
-    return -(x*x + y*y), word
-
-
-def leader_factors(circuit, *, ranked):
-    """Keep independent groups factored. No transition table or output sweep."""
-    groups = _groups(circuit, None, None, ranked=ranked)
+def leader_factors(circuit):
+    """Use the same CZ cancellation and wire groups for both readout modes."""
+    groups = _groups(circuit, None, None, ranked=True)
     leaders = {}
     factors = []
     for wires, ops in groups:

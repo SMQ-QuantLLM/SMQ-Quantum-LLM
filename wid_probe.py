@@ -44,10 +44,7 @@ def _check_known(qasm, record, shots, seed, top):
         words = tuple("00" if x < (2+np.sqrt(2))/4 else "11" for x in draws)
     else:
         return
-    if record.top_only:
-        ranked = sorted(expected, key=lambda w: (-abs(expected[w]), w))[:top]
-    else:
-        ranked = sorted(set(words), key=lambda w: (-words.count(w), w))[:top]
+    ranked = sorted(expected, key=lambda w: (-abs(expected[w]), w))[:top]
     error = max((abs(record.amplitudes.get(w, 0j) - expected[w]) for w in ranked), default=0.)
     if record.top_only:
         print(f"Matching analytic ranking {list(record.amplitudes) == ranked}")
@@ -64,7 +61,7 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
     watched = {fn.__code__: fn.__name__ for fn in
                (wid.WidOracle.submit, wid.WidOracle.invoke, wid.WidOracle.evolve,
                 wid.execute_run, wid.wid_jump, wid._inspect_position, wid._program,
-                leader_factors, _factor_program, _Readout.strongest, wid._readout,
+                leader_factors, _factor_program, _Readout.strongest, wid._rank_outputs, wid._readout,
                 wid._draw_digits, _ranked_inverse)}
     calls = dict.fromkeys(watched.values(), 0)
     trace = []
@@ -80,7 +77,7 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
         if name is None:
             return
         if event == "return" and name == "leader_factors" and arg:
-            largest = max(len(view.state) for _, view in arg)
+            largest = max(len(view.ranking) for _, view in arg)
         if event == "return" and name == "invoke" and arg is not None:
             handoff = arg
             trace.append("handoff")
@@ -110,7 +107,7 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
         position, record = LLMQuantumSimulator.wid_step(start)
     finally:
         sys.setprofile(previous)
-    if (trace != ["submit", "invoke", "_program", "leader_factors", "_readout",
+    if (trace != ["submit", "invoke", "_program", "leader_factors", "_rank_outputs", "_readout",
                   "handoff", "wid_jump", "_inspect_position"]
             or not 1 <= largest <= WID_LEADERS
             or suspended != [True, True] or getgeneratorstate(invocation) != GEN_CLOSED):
@@ -122,12 +119,18 @@ def probe(qasm, shots=1, seed=42, top=1, *, compare=False, top_only=False):
     print(" → ".join(trace))
     print(f"Oracle invocations {calls['invoke']}   Jumps {calls['wid_jump']}   "
           f"Full outcome scans {calls['strongest']}   Reference runs {calls['execute_run']}")
-    print(f"Oracle handoff {handoff.bit_length():,} bits   Largest final group {largest}")
+    print(f"Oracle handoff {handoff.bit_length():,} bits   Largest local ranking {largest}")
     print(f"Oracle suspended during jump and read {all(suspended)}")
     print(f"Valid result record {record is not None}")
     if record is None:
         raise RuntimeError("No result in the terminal register")
-    print(f"Projected and renormalized {record.projected}")
+    print(f"Approximate ranking or amplitudes {record.projected}")
+    stored = wid.read_top(position, top)
+    magnitudes = list(map(abs, stored.values()))
+    if (list(stored.items()) != list(record.amplitudes.items()) or len(stored) > WID_LEADERS
+            or magnitudes != sorted(magnitudes, reverse=True)):
+        raise RuntimeError("The oracle did not store the probability ranking in order")
+    print(f"Stored probability ranking verified ({len(stored)} rows)")
     if top_only:
         if (calls["_draw_digits"] or record.shots or record.counts
                 or len(record.amplitudes) > min(top, WID_LEADERS)):

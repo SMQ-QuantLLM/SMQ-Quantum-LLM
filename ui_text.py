@@ -4,7 +4,7 @@ LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
     "Exact sampling uses circuit gates at temperature 1 and shows amplitudes for the top states. "
-    "Wid Step keeps up to 16 states per connected group. Pruning makes the results approximate. "
+    "The Wid Step oracle ranks up to 16 outcomes by probability before drawing shots. A ranked outcome can have zero shots. When intermediate terms are pruned, the ranking and amplitudes can be approximate. "
     "Top states only stores up to 16 leading amplitudes without generating shots. "
     "Paste a completed 0x register to display its stored results. "
     "Wide sums stream and can take exponential time. "
@@ -69,8 +69,8 @@ ZH_CN = {
     "Copied Wid register as hexadecimal": "已将 Wid 寄存器复制为十六进制数",
     "Reading Wid register…": "正在读取 Wid 寄存器…",
     "Computing Wid Step…": "正在计算 Wid 步进…",
-    "Wid Step · Approximate · Normalized after pruning to 16 states per group":
-        "Wid 步进 · 近似结果 · 每组仅保留 16 个态后重新归一化",
+    "Wid Step · Approximate · Ranked by estimated probability":
+        "Wid 步进 · 近似结果 · 按估算概率排序",
     "Estimated amplitude": "估算振幅",
     "Estimated phase": "估算相位",
     "Estimated probabilities": "估算概率",
@@ -80,7 +80,7 @@ ZH_CN = {
     "Wid · Virtual tick 2^{:,} − 1 · {}": "Wid · 虚拟时刻 2^{:,} − 1 · {}",
     "No shots or amplitudes are stored at this position.":
         "此位置未存储测量结果或振幅。",
-    "Wid Step · Stored shots and amplitudes": "Wid 步进 · 已存储的测量结果和振幅",
+    "Wid Step · Ranked by probability · Stored shots": "Wid 步进 · 按概率排序 · 已存储测量结果",
     "{:,} qubits · {:,} stored shots · {:.1f} ms": "{:,} 个量子比特 · 已存储 {:,} 次测量 · {:.1f} 毫秒",
     "▶ Run Wid Step": "▶ 运行 Wid 步进",
     "Wid Step failed. {}": "Wid 步进失败。{}",
@@ -96,7 +96,7 @@ ZH_CN = {
     "Sign sampling unavailable · Using local moments": "符号采样不可用 · 使用局部矩",
     SAMPLING_TIP: (
         "精确采样使用电路门，温度须为 1，显示采样次数最多的基态的振幅。"
-        "Wid 步进为每个连通组最多保留 16 个态。发生截断时结果为近似值。"
+        "Wid 步进在采样前按概率排列最多 16 个态。入选的态可能未被采样。中间项被截断时，排名和振幅可能是近似值。"
         "“仅显示概率最高的态”直接保存最多 16 个振幅，不进行采样。"
         "粘贴已完成的 0x 寄存器即可显示已存储的结果。"
         "大规模求和采用流式处理，耗时可能呈指数增长。"

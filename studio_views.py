@@ -606,6 +606,7 @@ class ReadoutChart(W.QAbstractScrollArea):
             ]
         else:
             lines = [f"|{short_bits(row['bits'], 40)}⟩"]
+            amp_label = "Estimated amplitude" if self.result.get("wid_projected") else "Exact"
             if row["count"] is not None:
                 lines[0] += "    ·    " + self.ui(Message("{:,} shots", row["count"]))
             if self.mode == 0:
@@ -617,13 +618,13 @@ class ReadoutChart(W.QAbstractScrollArea):
                     )
                 if row["exact_amp"] is not None:
                     lines.append(
-                        f"{self.ui('Exact')}    {format_flex(row['exact_mag'])}    {format_phase_pi(row['exact_amp'])}"
+                        f"{self.ui(amp_label)}    {format_flex(row['exact_mag'])}    {format_phase_pi(row['exact_amp'])}"
                     )
             else:
                 for label, key in (
                     ("Model", "llm_prob"),
                     ("Sampled", "sampled_p"),
-                    ("Exact", "exact_prob"),
+                    ("Est. P" if self.result.get("wid_projected") else "Exact", "exact_prob"),
                 ):
                     if row[key] is not None:
                         v = row[key]

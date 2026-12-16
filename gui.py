@@ -285,9 +285,9 @@ class _StudioJobs:
         if result is None:
             return
         note = ("Wid Step · Highest probabilities · No shots" if result.top_only
-                else "Wid Step · Stored shots and amplitudes")
+                else "Wid Step · Ranked by probability · Stored shots")
         if result.projected:
-            note = "Wid Step · Approximate · Normalized after pruning to 16 states per group"
+            note = "Wid Step · Approximate · Ranked by estimated probability"
         self.q.put(("result", dict(
             n=len(next(iter(result.amplitudes))), gates=0, shots=len(result.shots), top=result.top,
             counts=result.counts, exact_amp_map=result.amplitudes, wid_register=value,
@@ -867,7 +867,10 @@ class _StudioJobs:
 
         # Combine top sampled outcomes and top exact/LLM outcomes if n <= 12
         seen: list[str] = []
-        for b in (res["exact_amp_map"] if res.get("top_only") else counts):
+        # A Wid archive already contains the oracle's ordered rows, including
+        # any leaders that happened to receive zero shots.
+        ranked = res.get("top_only") or res.get("triple_moments") == "wid"
+        for b in (res["exact_amp_map"] if ranked else counts):
             seen.append(b)
             if len(seen) >= res["top"]:
                 break
