@@ -5,6 +5,8 @@ A word's amplitude is the bilinear product of its two rows. Only the Born
 marginal, never a sampled sign or a local moment, selects the first row.
 """
 
+import heapq
+
 import numpy as np
 import torch
 
@@ -29,21 +31,22 @@ def _partition(field, width):
             steps = _schedule(labels, order, width)[2]
             # A reduced factor feeds at most one parent. Move its leaves to
             # that parent, counting output probes separately from gate factors.
-            live = dict(enumerate(map(set, labels)))
-            leaves = {i: {i} for i in live}
+            live = {i: (set(s), {i}, int(i >= len(field.fields))) for i, s in enumerate(labels)}
             for k, inputs in enumerate(steps):
-                axes, members = set(), set()
+                axes, members, p = set(), set(), 0
                 for j, _ in inputs:
-                    axes.update(live.pop(j))
-                    members.update(leaves.pop(j))
+                    child, group, count = live.pop(j)
+                    axes.update(child)
+                    p += count
+                    if len(group) > len(members):
+                        members, group = group, members
+                    members.update(group)
                 axes.remove(order[k])
-                idx = len(scopes) + k
-                live[idx], leaves[idx] = axes, members
-                p = sum(j >= len(field.fields) for j in members)
+                live[len(scopes) + k] = axes, members, p
                 if 0 < p < n:
                     cost = max(p, n - p) + len(axes), len(axes), p, k
                     if cost[0] <= width and (best is None or cost < best[0]):
-                        best = cost, members
+                        best = cost, members.copy()
     return None if best is None else best[1]
 
 
@@ -55,14 +58,23 @@ def _plan(terms, keep, space):
     for i, g in active.items():
         for a in g & internal:
             incident[a].add(i)
+    def neighbors(a):
+        return set().union(*(active[j] for j in incident[a]))
+
+    def score(a):
+        axes = neighbors(a)
+        return len(axes), len(axes & internal), a
+
+    queue = list(map(score, internal))
+    heapq.heapify(queue)
     steps = []
     live = 0
-    while internal:
-        def score(a):
-            axes = set().union(*(active[j] for j in incident[a]))
-            return len(axes), len(axes & internal), a, axes
-
-        width, _, axis, axes = min(map(score, internal))
+    while queue:
+        key = heapq.heappop(queue)
+        width, _, axis = key
+        if axis not in internal or key != score(axis):
+            continue
+        axes = neighbors(axis)
         # Two broadcast products plus the reduced result and scratch space.
         if live + (48 << width) > space:
             return None
@@ -80,6 +92,7 @@ def _plan(terms, keep, space):
         live += 16 << len(axes)
         for a in axes & internal:
             incident[a].add(idx)
+            heapq.heappush(queue, score(a))
         steps.append((sources, sorted(axes) + [axis]))
     return steps if live + (32 << len(keep)) <= space else None
 
@@ -127,19 +140,21 @@ def _reorder_checks(constraints, order):
     return rows
 
 
-class SharedSignReadout(HouseholderReadout):
+class SharedSignReadout:
     """Use the two-block Born sampler, restoring the original wire order."""
 
     def __init__(self, left, right, order, constraints, available):
-        super().__init__(left, right, _reorder_checks(constraints, order), available)
+        self.reader = HouseholderReadout(left, right, _reorder_checks(constraints, order), available)
         self.order = order
+        self.nbytes = self.reader.nbytes
+        self.draw_batch = self.reader.draw_batch
         self.shared_signs = left.shape[1].bit_length() - 1
-        self.left /= np.sqrt(self.levels[0].sum())
+        left /= np.sqrt(self.reader.levels[0].sum())
         self.query_batch = min(512, max(1, (available - self.nbytes) // (64 * left.shape[1])))
 
     def draw_batches(self, shots, batch, rng, device):
         restore = torch.as_tensor(np.argsort(self.order), device=device)
-        for rows in super().draw_batches(shots, batch, rng, device):
+        for rows in self.reader.draw_batches(shots, batch, rng, device):
             yield rows.index_select(1, restore)
 
     def log_amplitudes(self, bits):
@@ -147,11 +162,12 @@ class SharedSignReadout(HouseholderReadout):
         def labels(part):
             return part @ (1 << np.arange(part.shape[1] - 1, -1, -1))
 
-        i, j = labels(words[:, :self.cut]), labels(words[:, self.cut:])
+        cut = self.reader.cut
+        i, j = labels(words[:, :cut]), labels(words[:, cut:])
         values = np.empty(len(words), dtype=complex)
         for start in range(0, len(words), self.query_batch):
             rows = slice(start, start + self.query_batch)
-            values[rows] = np.einsum("ij,ij->i", self.left[i[rows]], self.right[j[rows]])
+            values[rows] = np.einsum("ij,ij->i", self.reader.left[i[rows]], self.reader.right[j[rows]])
         magnitude = abs(values)
         with np.errstate(divide="ignore"):
             logmag = np.log(magnitude)

@@ -482,7 +482,9 @@ def _triple_magnitude_estimates(model, state, words, *, sampler_only=False):
     views = []
     for wires, local in parts:
         h, reg = local[:2]
-        reader = None if sampler_only else block_plan(model, reg)
+        reader = getattr(reg, "_separator", None)
+        if reader is None and not sampler_only:
+            reader = block_plan(model, reg)
         if reader is not None:
             if len(parts) == 1:
                 chunk = max(chunk, reader.query_batch)
@@ -576,12 +578,11 @@ def _sample_counts_from_state(
                     correction=getattr(model, "triple_correction", None),
                     sign_sampler=sign_sampler, direct=temp == 1.,
                 )
-                from .triple_householder import HouseholderReadout
                 signs = sign_sampler is not None and isinstance(readout, SignReadout)
                 if signs and sign_info is not None:
                     sign_info.append(dict(sweeps=readout.sweeps, crossings=readout.crossings,
                                           pairs=readout.pairs, factor_bytes=readout.factor_bytes))
-                if signs or (temp == 1. and isinstance(readout, HouseholderReadout)):
+                if signs or (temp == 1. and hasattr(readout, "draw_batches")):
                     direct[id(local[1])] = readout
                     eff_batch = min(eff_batch, readout.draw_batch)
                     continue
