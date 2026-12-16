@@ -146,8 +146,33 @@ def cmd_qasm(args) -> None:
             print(f"custom-gate arities: {arities[0][0]:,}..{arities[-1][0]:,}")
         return
 
+    if getattr(args, "triple_exact", False):
+        from .triple_exact import exact_amplitudes, exact_counts
+        if args.triple_moments is not None or args.triple_sweeps is not None or args.temperature != 1.:
+            raise SystemExit("--triple-exact requires temperature 1 and no other sampling mode")
+        counts, plan = exact_counts(
+            qc, n, args.shots, args.seed, return_plan=True,
+            gate_cb=make_gate_streamer(args.stream_gates_every) if args.stream_gates else None)
+        print(f"{n} qubits, {n_gates:,} gates, {args.shots} shots (Triple exact, circuit gates)")
+        words = list(counts)[:args.top]
+        for word in words:
+            print(f"  {word}: {counts[word]} ({counts[word] / args.shots:.4f})")
+        print("Exact amplitudes", flush=True)
+        for word, amp in exact_amplitudes(plan, words).items():
+            print(f"  {word}: {amp:.12g}   |amp|={abs(amp):.12g}   phase={np.angle(amp):.12g} rad")
+        if args.compare:
+            if n > 20:
+                print("Skipping statevector comparison above 20 qubits")
+            else:
+                p = teacher_probs(qc, n)
+                observed = np.zeros_like(p)
+                for b, c in counts.items():
+                    observed[int(b, 2)] = c / args.shots
+                print(f"TVD(sampled, reference)={0.5 * np.abs(p - observed).sum():.4f}")
+        return
+
     if not args.checkpoint:
-        raise SystemExit("qasm: --checkpoint is required unless --parse-only is used")
+        raise SystemExit("qasm: use --checkpoint, --triple-exact or --parse-only")
 
     device = args.device or default_device()
     sim = LLMQuantumSimulator.from_checkpoint(args.checkpoint, device)
@@ -405,6 +430,8 @@ def main() -> None:
         help="parse/expand/validate the QASM without executing the learned model",
     )
     q.add_argument("--shots", type=int, default=4096)
+    q.add_argument("--triple-exact", action="store_true",
+                   help="draw directly from circuit unitaries at temperature 1, streaming wide sums")
     q.add_argument(
         "--triple-moments", type=int, default=None, metavar="ORDER",
         help="try global parity sampling, then local moments of this order (typically 4 or 5)",

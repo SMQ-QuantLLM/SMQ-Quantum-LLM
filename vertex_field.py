@@ -226,7 +226,10 @@ class _Reader:
 class _SlicedSweep:
     """Hold selected signs fixed so one reusable schedule fits the workspace."""
 
-    def __init__(self, count, fields, probes, temporal, available, rows):
+    def __init__(self, count, fields, probes, temporal, available, rows, *,
+                 basis_probes=False, progress=None):
+        self.basis_probes = basis_probes
+        self.progress = progress
         scopes = [scope for scope, _ in fields] + probes
         max_width = (available // (96 * rows)).bit_length() - 1
         for width in range(max_width, 0, -1):
@@ -275,7 +278,8 @@ class _SlicedSweep:
             self.peak, self.batch = 1, rows
             self.weights = [x[None] for _, x in fields]
             self.axes = probes + [scope for scope, _ in fields]
-        warnings.warn(f"Triple is streaming 2^{len(self.fixed)} sign assignments "
+        qualifier = "up to " if basis_probes else ""
+        warnings.warn(f"Triple is streaming {qualifier}2^{len(self.fixed)} sign assignments "
                       "to fit the workspace. Readout may take exponential time.",
                       RuntimeWarning, stacklevel=3)
 
@@ -309,8 +313,25 @@ class _SlicedReader:
 
     def _partials(self, values):
         sweep = self.sweep
+        bits = [0] * len(sweep.fixed)
+        free = []
+        for i, sign in enumerate(sweep.fixed):
+            if sweep.basis_probes:
+                # A prefix sampler has one unary probe per sign. Only skip
+                # assignments whose factor vanishes for the entire batch.
+                probe = values[sign]
+                if not probe[:, 1].any():
+                    continue
+                if not probe[:, 0].any():
+                    bits[i] = 1
+                    continue
+            free.append(i)
         if sweep.inner is None:
-            for bits in product((0, 1), repeat=len(sweep.fixed)):
+            for step, assignment in enumerate(product((0, 1), repeat=len(free)), 1):
+                if sweep.progress:
+                    sweep.progress(step, len(free))
+                for i, bit in zip(free, assignment):
+                    bits[i] = bit
                 z, level = np.ones(self.batch, complex), np.zeros(self.batch)
                 for axes, value in zip(sweep.axes, values):
                     term = value[(slice(None), *(bits[i] for i in axes))]
@@ -322,16 +343,19 @@ class _SlicedReader:
 
         # Consecutive Gray-code assignments differ on one sign. Carry the
         # reader forward and touch only the weights incident on that sign.
-        bits = [0] * len(sweep.fixed)
         reader = sweep.inner.reader(self.batch)
 
         def term(i):
             key = tuple(slice(None) if j is None else bits[j] for j in sweep.axes[i])
             return i, values[i][(slice(None), *key)]
 
+        if sweep.progress:
+            sweep.progress(1, len(free))
         yield reader.update(map(term, range(len(values))))
-        for step in range(1, 1 << len(bits)):
-            axis = (step & -step).bit_length() - 1
+        for step in range(1, 1 << len(free)):
+            if sweep.progress:
+                sweep.progress(step + 1, len(free))
+            axis = free[(step & -step).bit_length() - 1]
             bits[axis] ^= 1
             yield reader.update(map(term, sweep.incident[axis]))
 
@@ -348,12 +372,17 @@ class VertexField:
         self.outputs = list(range(n))
         self.retired = []
         self.rotations = np.tile(_I, (n, 1, 1))
+        self.nbytes = self.rotations.nbytes
         self._sweeps = {}
         self._norm = None
         ready = set()
         # Axis IDs are local to the field. A diagonal action needs no lift.
         # Otherwise the new sign is independent until its old one is summed.
         def add(labels, values):
+            # Stop building a resident field as soon as replay is needed.
+            self.nbytes += values.nbytes + 8 * len(labels)
+            if self.nbytes > self.budget:
+                self._fail()
             self.fields.append((tuple(labels), values.reshape((2,) * len(labels))))
 
         def apply_local(q):
@@ -401,9 +430,6 @@ class VertexField:
             if q not in ready:
                 apply_local(q)
         self.size = n + len(self.retired)
-        self.nbytes = self.rotations.nbytes + sum(v.nbytes + 8 * len(k) for k, v in self.fields)
-        if self.nbytes > self.budget:
-            self._fail()
 
     def _fail(self):
         raise TensorBudgetExceeded(

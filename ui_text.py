@@ -3,6 +3,8 @@
 LANGUAGES = ("English", "简体中文")
 
 SAMPLING_TIP = (
+    "Exact sampling uses circuit gates at temperature 1 and shows amplitudes for the top states. "
+    "Wide sums stream and can take exponential time. "
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
     "One-pass projection can approximate interactions when the sum needs multiple passes. "
     "Accuracy may be low. Turn it off to stream the full sum with a provisional |ψ| preview."
@@ -54,12 +56,18 @@ ZH_CN = {
     "Triple approx. · Order 4": "Triple 近似采样 · 四阶",
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
     "Triple · Sign sampling": "Triple · 符号采样",
+    "Triple · Exact sampling": "Triple · 精确采样",
+    "Triple · Exact Born sampling from circuit gates": "Triple · 根据电路门按玻恩规则精确采样",
+    "Triple exact · Current sum · Pass {:,} of 2^{}": "Triple 精确采样 · 当前求和 · 第 {:,} 遍，共 2^{} 遍",
+    "Stop sampling": "停止采样",
+    "Sampling stopped": "采样已停止",
     "Triple sign sampling · Suffix factors {:,} bytes": "Triple 符号采样 · 后缀因子 {:,} 字节",
     "Approximate sign sampling · {} sweeps per shot": "近似符号采样 · 每次采样扫描 {} 轮",
     "Shots · {:,} projected crossings · {:,} fitted CZ pairs · Fidelity unknown":
         "采样 · 已投影 {:,} 个交叉点 · 已拟合 {:,} 对 CZ 门 · 保真度未知",
     "Sign sampling unavailable · Using local moments": "符号采样不可用 · 使用局部矩",
     SAMPLING_TIP: (
+        "精确采样使用电路门，温度须为 1，显示采样次数最多的基态的振幅。大规模求和采用流式处理，耗时可能呈指数增长。"
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
         "若完整求和需要多次计算，单次投影会近似处理部分相互作用，精度可能较低。"
         "关闭此选项可流式计算完整的和，并预览临时的 |ψ| 估算值。"
@@ -275,6 +283,7 @@ ZH_CN = {
     "Amplitudes from the completed Householder basis": "使用完整的豪斯霍尔德基计算振幅",
     "Triple · Direct Born sampling from learned gates": "Triple · 从学习到的量子门直接进行玻恩采样",
     "Coherent readout · {} shared signs": "相干读出 · {} 个共享符号",
+    "Coherent readout · One shared sign": "相干读出 · 1 个共享符号",
     "Absolute amplitudes from fitted gates": "由拟合量子门计算的绝对振幅",
     "exact statevector skipped (n={} > 20)": "已跳过精确态矢量计算（n={} > 20）",
     "Triple sampling failed. {}": "Triple 采样失败。{}",

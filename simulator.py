@@ -140,16 +140,30 @@ class LLMQuantumSimulator:
         canonical_phase: bool = True,
         *,
         triple: bool = False,
+        triple_exact: bool = False,
     ) -> dict[str, complex]:
         """Query absolute complex amplitudes without enumerating all outcomes.
 
         triple=True uses direct maps or coherently sums fitted Pauli rotations.
-        It raises ValueError if the bounded plan is unavailable. Set
+        triple_exact=True uses the specified circuit gates and streams wide sums.
+        Set
         canonical_phase=False to compare phases across separate requests.
         """
         n = int(n_qubits) if n_qubits is not None else circuit_num_qubits(circuit)
         if not bitstrings:
             return {}
+        if triple_exact:
+            if triple:
+                raise ValueError("Choose either triple or triple_exact")
+            from .triple_exact import exact_amplitudes, exact_readout
+            budget = int(os.environ.get("SMQ_TENSOR_MB", "5120")) << 20
+            values = exact_amplitudes(exact_readout(circuit, n, budget), bitstrings)
+            if canonical_phase:
+                reference = max(values.values(), key=abs)
+                if reference:
+                    rotation = reference.conjugate() / abs(reference)
+                    values = {word: amp * rotation for word, amp in values.items()}
+            return values
         rows = np.zeros((len(bitstrings), n), dtype=np.int64)
         for i, bstr in enumerate(bitstrings):
             if triple and (len(bstr) != n or set(bstr) - {"0", "1"}):
@@ -490,8 +504,16 @@ class LLMQuantumSimulator:
         triple_moments: int | None = None,
         triple_coherent: bool = False,
         triple_sweeps: int | None = None,
-    ) -> dict[str, int]:
+        triple_exact: bool = False,
+        return_amplitudes: bool = False,
+    ) -> dict[str, int] | tuple[dict[str, int], dict[str, complex]]:
         """Triple modes try global parity and coherent amplitude groups.
+
+        triple_exact draws from the specified unitary circuit at temperature
+        one, bypassing learned gates and the decoder. Oversized sign sums
+        stream in slices and can take exponential time. With triple_exact,
+        return_amplitudes=True returns (counts, amplitudes) for the observed
+        words, retaining the circuit's global phase.
 
         triple_moments allows local moments of that order when necessary.
         triple_coherent uses the full sign sum instead, which can take
@@ -502,9 +524,21 @@ class LLMQuantumSimulator:
         sweeps can introduce bias. Incompatible plans retain the requested
         moment order (default 5) and any proven parity checks.
         """
+        if return_amplitudes and not triple_exact:
+            raise ValueError("return_amplitudes requires triple_exact=True")
         if triple_coherent and triple_moments is not None:
             raise ValueError("Choose either triple_coherent or triple_moments")
         n = int(n_qubits) if n_qubits is not None else circuit_num_qubits(circuit)
+        if triple_exact:
+            if triple_coherent or triple_moments is not None or triple_sweeps is not None:
+                raise ValueError("Use triple_exact on its own")
+            from .triple_exact import exact_amplitudes, exact_counts
+            counts, plan = exact_counts(circuit, n, shots, seed, temperature=temperature,
+                                        progress_cb=progress_cb, gate_cb=gate_cb,
+                                        sample_progress_cb=sample_progress_cb, return_plan=True)
+            if return_amplitudes:
+                return counts, exact_amplitudes(plan, list(counts))
+            return counts
         state = self._get_state(
             circuit,
             n,
@@ -542,7 +576,9 @@ class LLMQuantumSimulator:
         triple_moments: int | None = None,
         triple_coherent: bool = False,
         triple_sweeps: int | None = None,
-    ) -> dict[str, int]:
+        triple_exact: bool = False,
+        return_amplitudes: bool = False,
+    ) -> dict[str, int] | tuple[dict[str, int], dict[str, complex]]:
         qc, n = circuit_from_qasm(qasm)
         return self.execute(
             qc,
@@ -559,6 +595,8 @@ class LLMQuantumSimulator:
             triple_moments=triple_moments,
             triple_coherent=triple_coherent,
             triple_sweeps=triple_sweeps,
+            triple_exact=triple_exact,
+            return_amplitudes=return_amplitudes,
         )
 
     def expectation_z(

@@ -23,6 +23,7 @@ class TripleRegister(TensorRegister):
         self.pair_updates = 0
         self.geometry = None
         self._moments = None
+        self._echo = None
         self._parity = None
         self._separator = None
         self._standard = None
@@ -108,6 +109,21 @@ class TripleRegister(TensorRegister):
                 return self
             # An unbounded parity elimination would delegate to this field.
             field = field.joint
+        # A reversible echo can draw in its intermediate basis at unit
+        # temperature. Other temperatures need the original wire prefixes.
+        if (direct and moment_order is not None and sign_sampler is None
+                and self._parity is None and not self._constraints):
+            from .triple_moments import echo_readout
+            if self._echo is None:
+                self._echo = echo_readout(field, self.budget - self.storage,
+                                          stream=self.predicted_stream)
+                if self._echo is not None:
+                    self.storage += self._echo.nbytes
+            if self._echo is not None:
+                return self._echo
+        elif self._echo is not None:
+            self.storage -= self._echo.nbytes
+            self._echo = None
         if self._readout_stream is not None:
             # A previous amplitude query must not reduce the shot workspace.
             if self._standard is not None:

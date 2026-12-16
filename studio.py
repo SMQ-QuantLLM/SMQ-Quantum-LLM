@@ -443,9 +443,10 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.one_shot.setVisible(not self.neural_amps.isHidden() and self.neural_amps.isChecked())
 
     def _sampling_changed(self, index):
-        triple = tuple(SAMPLING_MODES.values())[index] is not None
+        mode = tuple(SAMPLING_MODES.values())[index]
+        triple = mode is not None
         self.compare.setVisible(not triple)
-        self.neural_amps.setVisible(triple)
+        self.neural_amps.setVisible(triple and mode != "exact")
         self._projection_visibility()
         self.ui.bind(self.settings_info.setToolTip, SAMPLING_TIP if triple else self.compare_tip)
         self._mark_previous()
@@ -1162,6 +1163,14 @@ class Studio(W.QMainWindow, _StudioJobs):
                 self._status(value, BLUE)
             elif kind in ("progress", "sample_progress"):
                 self._progress(value, kind == "sample_progress")
+            elif kind == "exact_progress":
+                if not self._stop_amplitudes.is_set():
+                    self.busy = "summing"
+                    self.ui.bind(self.run_button.setText, "Stop sampling")
+                    self.run_button.setEnabled(True)
+                    self._status(value, BLUE)
+            elif kind == "exact_stopped":
+                self._busy("", "Sampling stopped")
             elif kind == "amplitude_preview":
                 self.busy = "summing"
                 self.progress.setRange(0, 0)
@@ -1210,7 +1219,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.chart.active = ""
         for i, key in ((0, "llm_amp_map"), (2, "obs")):
             tab = self.tabs.button(i)
-            enabled = res[key] is not None or (i == 0 and bool(res.get("magnitude_estimates")))
+            enabled = res[key] is not None or (i == 0 and bool(res.get("magnitude_estimates") or res.get("exact_amp_map")))
             tab.setEnabled(enabled)
             self.ui.bind(tab.setToolTip, "" if enabled else "Use Standard sampling for this view.")
         self.all_columns.setVisible(res["llm_amp_map"] is not None and res.get("triple_moments") is None)
@@ -1277,7 +1286,8 @@ class Studio(W.QMainWindow, _StudioJobs):
         else:
             self._status(Message("Run complete   ·   {:,} qubits   ·   {:,} gates   ·   {:,} shots",
                                  res["n"], res["gates"], res["shots"]))
-        self.ui.bind(self.activity.setText, f"{ms:.1f} ms   ·   {self.sim.device.upper()}")
+        device = "CPU" if res.get("triple_moments") == "exact" else self.sim.device.upper()
+        self.ui.bind(self.activity.setText, f"{ms:.1f} ms   ·   {device}")
 
     def _table_text(self):
         neural = self.last and self.last.get("neural_amplitudes", False)
@@ -1304,7 +1314,8 @@ class Studio(W.QMainWindow, _StudioJobs):
             if key.startswith("llm_") and self.last["llm_amp_map"] is None:
                 hide = not (self.last.get("magnitude_estimates") and key in ("llm_prob", "llm_mag"))
             if key.startswith("exact"):
-                hide = hide or self.last["exact_probs" if key == "exact_prob" else "exact_amps"] is None
+                values = self.last["exact_probs" if key == "exact_prob" else "exact_amps"]
+                hide = hide or (values is None and self.last.get("exact_amp_map") is None)
             self.table.setColumnHidden(i, hide)
             if i == 0:
                 width = min(152, max(69, 36 + self.last["n"] * 8))

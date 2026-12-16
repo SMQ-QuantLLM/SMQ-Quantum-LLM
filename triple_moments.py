@@ -1,8 +1,8 @@
-"""Opt-in approximate sampling of a Triple vertex field.
+"""Opt-in sampling of a Triple vertex field.
 
-Keep all X, Y, Z directions on overlapping connected neighborhoods. The
-register's complex transition weights stay intact. Only the sampling model
-factorizes moments outside the retained neighborhoods.
+Stream a shared sign through reversible echoes when possible. The local
+approximation keeps X, Y, Z directions on overlapping neighborhoods and
+factorizes moments outside them.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def _transfer(matrix):
     return np.einsum("aij,bji->ab", basis, matrix @ basis @ matrix.conj().T).real / len(matrix)
 
 
-def _rotations(field):
+def _rotations(field, *, keep_phase=False):
     """Follow the lifted signs back to their physical wires in circuit order."""
     wires = list(range(field.n))
     inputs = {}
@@ -59,7 +59,7 @@ def _rotations(field):
             if i in inputs:
                 gates.append((i, None, np.diag(value)))
             else:
-                inputs[i] = value / np.linalg.norm(value)
+                inputs[i] = value if keep_phase else value / np.linalg.norm(value)
         elif len(labels) == 2 and labels[0] == len(wires):
             i = wires[labels[1]]
             wires.append(i)
@@ -81,7 +81,7 @@ def _rotations(field):
                     previous = previous.reshape(2, 2, 2, 2).transpose(1, 0, 3, 2).reshape(4, 4)
                 matrix = matrix @ previous
             cz = matrix[0, 0] and np.array_equal(matrix, matrix[0, 0] * _CZ)
-            gates.append((i, j, None if cz else matrix))
+            gates.append((i, j, None if cz and not keep_phase else matrix))
     if len(inputs) != field.n or [wires[x] for x in field.outputs] != list(range(field.n)):
         raise ValueError("Incomplete Triple sign map")
     gates.extend((i, None, matrix) for i, matrix in enumerate(field.rotations))
@@ -616,3 +616,228 @@ class TripleMoments:
             yield torch.from_numpy(logp).to(bits.device, torch.float32)
             signs[:, i] = 1 - 2 * bits[:, i].detach().cpu().numpy()
             mass += signs[:, i] * correction
+
+
+class EchoReadout:
+    """Stream two orientations of one shared sign through local mixers.
+
+    Before the last reversible layer, a word y has amplitude
+    sum_s initial[s] * prod_i local[i, y_i, s]. Trace each unseen wire
+    by multiplying overlaps. The final mixer only interferes y with
+    the word obtained by pulling one output flip back through that layer.
+    """
+
+    shared_signs = 1
+
+    def __init__(self, initial, local, suffix, wire, mixer, flips, available, *, outputs=None):
+        self.n = len(local)
+        self.initial = initial
+        self.local = local
+        self.wire = wire
+        self.mixer = mixer
+        self.flips = flips
+
+        # Every permutation of two bits is affine. The difference between
+        # the two predecessors is independent of the sampled word.
+        delta = np.zeros(self.n, np.uint8)
+        delta[wire] = 1
+        moves = []
+        for a, b, dest, phase in reversed(suffix):
+            inverse = dest.argsort()
+            diff = inverse[0] ^ inverse[2 * delta[a] + delta[b]]
+            delta[a], delta[b] = divmod(diff, 2)
+            relative = phase[np.arange(4) ^ diff] / phase
+            moves.append((a, b, dest, None if np.all(relative == 1) else relative))
+        self.moves = moves[::-1]
+        self.delta = delta
+
+        # G_i[s,t] is the overlap on sites strictly after i. This also
+        # handles learned local operators whose columns are not orthogonal.
+        gram = local.conj().transpose(0, 2, 1) @ local
+        self.overlap = np.ones_like(gram)
+        self.overlap[:-1] = np.cumprod(gram[:0:-1], axis=0)[::-1]
+        self.nbytes = (initial.nbytes + local.nbytes + flips.nbytes + delta.nbytes
+                       + self.overlap.nbytes + 128 * len(moves))
+        # Sampling only needs a ratio of phases. Exact amplitude queries
+        # also need the phase on each predecessor and each output wire.
+        if outputs is not None:
+            self.suffix = suffix
+            self.outputs = outputs
+            self.nbytes += 128 * len(suffix)
+        self.draw_batch = (available - self.nbytes) // (16 * self.n + 1024)
+
+    def amplitudes(self, bits):
+        """Undo the reversible suffix for both inputs to the final mixer."""
+        before = bits ^ self.flips
+        phase = np.ones(len(bits), complex)
+        for q, op in enumerate(self.outputs):
+            if q != self.wire:
+                phase *= op[bits[:, q], before[:, q]]
+        result = np.zeros(len(bits), complex)
+        for k in (0, 1):
+            mid = before.copy()
+            mid[:, self.wire] = k
+            coeff = self.mixer[bits[:, self.wire], k]
+            for a, b, dest, weights in reversed(self.suffix):
+                x = dest.argsort()[2 * mid[:, a] + mid[:, b]]
+                coeff *= weights[x]
+                mid[:, a], mid[:, b] = x >> 1, x & 1
+            pair = np.tile(self.initial, (len(bits), 1))
+            for q, op in enumerate(self.local):
+                pair *= op[mid[:, q]]
+            result += coeff * pair.sum(axis=1)
+        return phase * result
+
+    @staticmethod
+    def _p0(mass):
+        norm = mass.sum(axis=1)
+        if np.any(~np.isfinite(norm) | (norm <= 0)):
+            raise FloatingPointError("Invalid Triple echo probability")
+        return np.clip(mass[:, 0] / norm, 0., 1.)
+
+    def _probabilities(self, bits):
+        chosen = np.broadcast_to(self.initial, (len(bits), 2))
+        partner = chosen
+        for i, (op, overlap) in enumerate(zip(self.local, self.overlap)):
+            trial = chosen[:, None, :] * op
+            mass = np.einsum("bxi,ij,bxj->bx", trial.conj(), overlap, trial).real
+            yield i, self._p0(mass)
+            chosen = chosen * op[bits[:, i]]
+            partner = partner * op[bits[:, i] ^ self.delta[i]]
+            if i % 32 == 31:
+                # Keep the relative phase and magnitude of the two words.
+                scale = np.maximum(abs(chosen).max(1), abs(partner).max(1))
+                if np.any(~np.isfinite(scale) | (scale <= 0)):
+                    raise FloatingPointError("Invalid Triple echo scale")
+                chosen /= scale[:, None]
+                partner /= scale[:, None]
+
+        # Sampling y selects the pair with mass |A(y)|² + |A(y xor delta)|².
+        # Discard the internal choice and draw the last bit coherently.
+        left, right = chosen.sum(1), partner.sum(1)
+        for a, b, dest, phase in self.moves:
+            x = 2 * bits[:, a] + bits[:, b]
+            if phase is not None:
+                right *= phase[x]
+            y = dest[x]
+            bits[:, a], bits[:, b] = y >> 1, y & 1
+        k = bits[:, self.wire]
+        result = left[:, None] * self.mixer[:, k].T + right[:, None] * self.mixer[:, k ^ 1].T
+        yield self.wire, self._p0(abs(result)**2)
+        bits ^= self.flips
+
+    def draw_batches(self, shots, batch, rng, device):
+        if not 0 < batch <= self.draw_batch:
+            raise ValueError("Batch exceeds the Triple echo workspace")
+        limit = self.draw_batch // batch * batch
+        for start in range(0, shots, limit):
+            bits = np.empty((min(limit, shots - start), self.n), np.uint8)
+            for wire, p0 in self._probabilities(bits):
+                bits[:, wire] = rng.random(len(bits)) >= p0
+            for i in range(0, len(bits), batch):
+                yield torch.as_tensor(bits[i:i + batch], device=device, dtype=torch.long)
+
+
+def _echo_phase_field(field, stream, available):
+    """Remove magnitude drift from learned phase gates before local fusion."""
+    # The saved field already contains products such as H T H. Correct
+    # each distinct primitive once without modifying the shared predictions.
+    replacements = {}
+    for index, op in enumerate(stream.operators):
+        if op.shape != (2, 2) or op[0, 1] != 0 or op[1, 0] != 0:
+            continue
+        diagonal = op.diagonal()
+        magnitude = diagonal.abs()
+        if 0 < (magnitude - 1).abs().max().item() < 1e-6:
+            replacements[index] = torch.diag(diagonal / magnitude)
+    if not replacements:
+        return field
+
+    def gates():
+        wires = iter(stream.wiring)
+        for a, b, index in zip(wires, wires, wires, strict=True):
+            yield a, b, replacements.get(index, stream.operators[index])
+
+    return VertexField(field.n, gates(), available)
+
+
+def echo_readout(field, available, *, stream=None, keep_phase=False):
+    """Find a single input sign and a single output mixer in the learned field."""
+    from .tetrahedron import _symmetry
+
+    n = field.n
+    # Price unpacked gate matrices, wire labels and per-wire products
+    # before building the temporary view of the learned field.
+    if 512 * (field.size + len(field.fields) + n) > available:
+        return None
+    if stream is not None:
+        # Reject multiple final mixers before replaying any phase gates.
+        r = field.rotations
+        if np.count_nonzero((r[:, 0, 0] != 0) & (r[:, 0, 1] != 0)) > 1:
+            return None
+        corrected = _echo_phase_field(field, stream, available)
+        if corrected is not field:
+            field = corrected
+            available -= field.nbytes
+    flips = np.zeros(n, np.uint8)
+    wire = None
+    for i, r in enumerate(field.rotations):
+        rule = _symmetry(torch.from_numpy(r))
+        if rule is not None:
+            flips[i] = rule[0][0]
+            continue
+        if wire is not None:
+            return None
+        # The mixer must preserve pair mass up to a common scalar.
+        gram = r.conj().T @ r
+        scale = gram[0, 0].real
+        if scale <= 0 or not np.allclose(gram, scale * np.eye(2), atol=1e-14 * scale, rtol=0):
+            return None
+        wire = i
+    if wire is None:
+        return None
+
+    inputs, _, gates = _rotations(field, keep_phase=keep_phase)
+    shared = [q for q, x in inputs.items() if np.count_nonzero(x) == 2]
+    if len(shared) != 1:
+        return None
+    sign, = shared
+    initial = inputs[sign].copy()
+    labels = np.array([[np.argmax(abs(inputs[i]))] * 2 for i in range(n)])
+    if keep_phase:
+        for q, state in inputs.items():
+            if q != sign:
+                initial *= state[labels[q, 0]]
+    labels[sign] = [0, 1]
+    local = np.tile(np.eye(2, dtype=complex), (n, 1, 1))
+    # Track each wire independently so disjoint gates can be interleaved.
+    # 0 = reversible preparation, 1 = local operator, 2 = reversible readout.
+    stage = [0] * n
+    suffix = []
+    for a, b, matrix in gates[:-n]:
+        if b is None:
+            if stage[a] == 2:
+                return None
+            stage[a] = 1
+            local[a] = matrix @ local[a]
+            continue
+        rule = _symmetry(torch.from_numpy(_CZ if matrix is None else matrix))
+        if rule is None:
+            return None
+        dest, phase = rule
+        if keep_phase:
+            phase = matrix[dest, np.arange(4)]
+        if stage[a] or stage[b]:
+            stage[a] = stage[b] = 2
+            suffix.append((a, b, dest, phase))
+        else:
+            x = 2 * labels[a] + labels[b]
+            initial *= phase[x]
+            y = dest[x]
+            labels[a], labels[b] = y >> 1, y & 1
+    if not suffix:
+        return None
+    local = np.take_along_axis(local, labels[:, None, :], axis=2)
+    plan = EchoReadout(initial, local, suffix, wire, field.rotations[wire], flips, available,
+                       outputs=field.rotations if keep_phase else None)
+    return plan if plan.draw_batch > 0 else None

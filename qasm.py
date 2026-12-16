@@ -1124,6 +1124,7 @@ def circuit_from_qasm(text: str):
     total_cbits = 0
     invocations: list[_TopInvocation] = []
     total_primitives = 0
+    measured = mid_measurement = False
 
     for stmt, offset, line in top:
         if _starts_keyword(stmt, "openqasm"):
@@ -1167,6 +1168,7 @@ def circuit_from_qasm(text: str):
             raise ValueError(f"internal error: unparsed gate definition at line {line}")
         if _starts_keyword(stmt, "measure"):
             _validate_measure(stmt, qregs, cregs)
+            measured = True
             continue
         if _starts_keyword(stmt, "barrier"):
             rest = stmt[len("barrier") :].strip()
@@ -1176,6 +1178,7 @@ def circuit_from_qasm(text: str):
                 )
             continue
 
+        mid_measurement |= measured
         name, param_exprs, operands = _parse_call_statement(stmt, f"line {line}")
         params = tuple(_qasm_eval(expr) for expr in param_exprs)
         qubit_sets = _resolve_top_operands(operands, qregs, f"gate call at line {line}")
@@ -1215,4 +1218,5 @@ def circuit_from_qasm(text: str):
     qc.qasm_qregs = qregs
     qc.qasm_cregs = cregs
     qc.qasm_n_cbits = int(total_cbits)
+    qc.qasm_mid_measurement = mid_measurement
     return qc, total_qubits

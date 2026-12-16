@@ -379,7 +379,7 @@ def _flip_table(word, rotations, available):
 class AmplitudePlan:
     """Compile once for a batch of words. No output probability table is built."""
 
-    def __init__(self, zs, packets, xs, gates, phase, available, *, fold=False):
+    def __init__(self, zs, packets, xs, gates, phase, available, *, fold=False, measured_only=False):
         n = len(zs)
         self.xs = xs
         self.word, scalar, rotations = _reduce(packets)
@@ -401,6 +401,8 @@ class AmplitudePlan:
                 self.reference, anchor = _anchor(n, gates)
                 self.phase = phase * scalar * anchor
                 return
+        if measured_only:
+            raise _Unsupported("Output parities do not separate the rotations")
         if fold:
             # The only remaining ambiguity is the intersection of the
             # rotation span and the measurement frame. Solve it once.
@@ -684,14 +686,17 @@ def _prefer_fold(code, packets):
 def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None, correction=None):
     budget = available
     frame = {}
-    wires = iter(stream.wiring)
+
+    def fit(expand):
+        wires = iter(stream.wiring)
+        return _rotate(n, zip(wires, wires, wires, strict=True),
+                       (op.numpy() for op in stream.operators), frame=frame, expand=expand)
+
     try:
         available -= stream_workspace(n, stream)
         if available <= 0:
             raise _TooWide
-        zs, packets, error = _rotate(n, zip(wires, wires, wires, strict=True),
-                                     (op.numpy() for op in stream.operators), frame=frame,
-                                     expand=neural)
+        zs, packets, error = fit(neural)
         plan = AmplitudePlan(zs, packets, available=available, **frame)
         if neural and _prefer_fold(plan.code, packets):
             # The larger schedule fits, but would be repeated for every word.
@@ -700,6 +705,17 @@ def compile_amplitudes(n, stream, available, *, neural=False, max_bond=None, cor
         plan.error = error
         return plan
     except _Unsupported as exc:
+        if not neural:
+            # Controlled phases need the expanded decoder. Allow this direct
+            # readout only if fixing the output eliminates the entire sum.
+            try:
+                zs, packets, error = fit(True)
+                plan = AmplitudePlan(zs, packets, available=available, measured_only=True, **frame)
+            except (_Unsupported, _TooWide):
+                pass
+            else:
+                plan.error = error
+                return plan
         raise UnsupportedFit(str(exc)) from exc
     except _TooWide as exc:
         if not neural:

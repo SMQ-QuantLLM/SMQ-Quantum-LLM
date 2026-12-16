@@ -223,6 +223,7 @@ SAMPLING_MODES = {
     "Triple approx. · Order 4": 4,
     "Triple approx. · Order 5": 5,
     "Triple · Sign sampling": "signs",
+    "Triple · Exact sampling": "exact",
 }
 
 
@@ -419,6 +420,47 @@ class _StudioJobs:
                 evolve_t0[0] = time.perf_counter()
                 self.q.put(("progress", (0, max(1, n_gates), "", evolve_t0[0])))
 
+                if triple_moments == "exact":
+                    from .triple_exact import exact_amplitudes, exact_counts
+                    sampling = True
+                    last_pass = [0.]
+
+                    def slice_progress(index, cut_bits):
+                        if stop.is_set():
+                            raise InterruptedError
+                        now = time.perf_counter()
+                        if now - last_pass[0] >= .2:
+                            self.q.put(("exact_progress" if sampling else "sign_progress", Message(
+                                "Triple exact · Current sum · Pass {:,} of 2^{}", index, cut_bits)))
+                            last_pass[0] = now
+
+                    try:
+                        counts, plan = exact_counts(
+                            qc, n, shots, seed, temperature=temp, gate_cb=_gate, progress_cb=_prog,
+                            sample_progress_cb=_sample_prog, slice_progress=slice_progress, return_plan=True)
+                    except InterruptedError:
+                        self.q.put(("exact_stopped", None))
+                        return
+                    sampling = False
+                    res = dict(
+                        n=n, gates=n_gates, shots=shots, counts=counts, top=top, warn=None,
+                        triple_moments="exact", neural_amplitudes=False,
+                        sampling_note="Triple · Exact Born sampling from circuit gates",
+                        obs=None, llm_amp_map=None, llm_probs=None, exact_amps=None, exact_probs=None,
+                        tvd=None, fidelity=None, amp_fidelity=None, compare_note=None,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+                    if last_pass[0]:
+                        self.q.put(("amplitude_preview", res.copy()))
+                    try:
+                        res["exact_amp_map"] = exact_amplitudes(plan, list(counts)[:top])
+                    except InterruptedError:
+                        res["amplitude_stopped"] = True
+                    except FloatingPointError as exc:
+                        res["warn"] = Message("Amplitudes unavailable. {}", str(exc))
+                    res["elapsed_ms"] = (time.perf_counter() - t0) * 1000.0
+                    self.q.put(("result", res))
+                    return
+
                 # The sampler and optional fitted readout share one evolved state.
                 with torch.no_grad():
                     state = _evolve_circuit(
@@ -468,8 +510,9 @@ class _StudioJobs:
                     complete = all(getattr(getattr(reg, "_parity", None), "columns", None) is not None
                                    for reg in registers)
                     notes = ["Triple direct sampling · Parity readout"]
-                    separators = [reg._separator for reg in registers
-                                  if temp == 1. and getattr(reg, "_separator", None) is not None]
+                    separators = [view for reg in registers
+                                  for view in (getattr(reg, "_separator", None), getattr(reg, "_echo", None))
+                                  if temp == 1. and view is not None]
                     if views or parity:
                         notes = [Message("Triple approximate sampling · Order {} · Fidelity unknown",
                                          5 if use_signs else triple_moments)]
@@ -492,8 +535,9 @@ class _StudioJobs:
                     if separators:
                         if len(separators) == len(registers):
                             notes = ["Triple · Direct Born sampling from learned gates"]
-                        notes.append(Message("Coherent readout · {} shared signs",
-                                             sum(view.shared_signs for view in separators)))
+                        signs = sum(view.shared_signs for view in separators)
+                        notes.append("Coherent readout · One shared sign" if signs == 1
+                                     else Message("Coherent readout · {} shared signs", signs))
                     if parity:
                         width = max(info["largest_support"] for info in parity)
                         error = max(info["relative_operator_error_bound"] for info in parity)
@@ -789,10 +833,13 @@ class _StudioJobs:
             lprob = lmag * lmag if lmag is not None else None
             if llm_probs is not None and idx >= 0:
                 lprob = float(llm_probs[idx])
-            eamp = complex(exact_amps[idx]) if (exact_amps is not None and idx >= 0) else None
+            eamp = (complex(exact_amps[idx]) if exact_amps is not None and idx >= 0
+                    else res.get("exact_amp_map", {}).get(bstr))
             emag = abs(eamp) if eamp is not None else None
             ephase = (math.atan2(eamp.imag, eamp.real) if (eamp is not None and emag > 0) else 0.0) if eamp is not None else None
             eprob = float(exact_probs[idx]) if (exact_probs is not None and idx >= 0) else None
+            if eamp is not None and eprob is None:
+                eprob = emag * emag
             rows.append(
                 {
                     "bits": bstr,
@@ -817,16 +864,17 @@ class _StudioJobs:
             w = csv.writer(f)
             if res.get("triple_moments") is not None:
                 columns = ["bitstring", "shots_count", "sampled_prob", "sampling"]
-                if res["llm_amp_map"] is not None:
-                    columns.extend(["llm_amp_real", "llm_amp_imag", "llm_mag", "llm_phase_rad", "llm_prob"])
+                source = "exact" if res.get("exact_amp_map") is not None else "llm"
+                if res.get(source + "_amp_map") is not None:
+                    columns.extend(source + suffix for suffix in ("_amp_real", "_amp_imag", "_mag", "_phase_rad", "_prob"))
                 elif res.get("magnitude_estimates"):
                     columns.extend(["estimated_magnitude", "estimated_probability"])
                 w.writerow(columns)
                 for r in rows:
                     row = [r["bits"], r["count"], r["sampled_p"], res["sampling_note"]]
-                    amp = r["llm_amp"]
+                    amp = r[source + "_amp"]
                     if amp is not None:
-                        row.extend([amp.real, amp.imag, r["llm_mag"], r["llm_phase"], r["llm_prob"]])
+                        row.extend([amp.real, amp.imag, r[source + "_mag"], r[source + "_phase"], r[source + "_prob"]])
                     elif res.get("magnitude_estimates"):
                         row.extend([r["llm_mag"], r["llm_prob"]])
                     w.writerow(row)
@@ -1228,6 +1276,7 @@ class SMQLLMGuiApp(_StudioJobs):
             "exact_amp",
             "exact_mag",
             "exact_prob",
+            "exact_phase",
         )
         self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=10)
         self.headings = (
@@ -1241,6 +1290,7 @@ class SMQLLMGuiApp(_StudioJobs):
             ("exact_amp", "Exact Amp ψ (Re + Im i)", 168),
             ("exact_mag", "Exact |ψ|", 74),
             ("exact_prob", "Exact |ψ|²", 78),
+            ("exact_phase", "Exact phase", 115),
         )
         self._update_headings()
         for c, _, w in self.headings:
@@ -1384,13 +1434,17 @@ class SMQLLMGuiApp(_StudioJobs):
             messagebox.showerror(self.ui("QASM Validation Error"), str(e))
 
     def _sampling_changed(self, _event=None):
-        triple = tuple(SAMPLING_MODES.values())[self.sampling.current()] is not None
+        mode = tuple(SAMPLING_MODES.values())[self.sampling.current()]
+        triple = mode is not None
         self.compare.configure(state="disabled" if self.busy or triple else "normal")
-        self.neural_amps.configure(state="disabled" if self.busy or not triple else "normal")
-        enabled = triple and self.var_neural_amps.get() and not self.busy
+        amps = triple and mode != "exact" and not self.busy
+        self.neural_amps.configure(state="normal" if amps else "disabled")
+        enabled = amps and self.var_neural_amps.get()
         self.one_shot.configure(state="normal" if enabled else "disabled")
         caption = "▶ Sample & Show Amplitudes" if triple else "▶ Evolve & Compute Amplitudes"
-        self.btn_run.configure(text=self.ui("Stop amplitude sum" if self.busy == "summing" else caption))
+        if self.busy == "summing":
+            caption = "Stop amplitude sum"
+        self.btn_run.configure(text=self.ui(caption))
 
     def _set_busy(self, busy: bool, msg: str | None = None) -> None:
         self.busy = busy
@@ -1479,7 +1533,8 @@ class SMQLLMGuiApp(_StudioJobs):
         self._prog_last_done = 0
         self._prog_ewma_rate = 0.0
         self.ui.bind(self.var_eta.set, "Parsing QASM & preparing gate stream ...  |  ETA: calculating...")
-        self._set_busy(True, "Evolving quantum circuit via O(log G) neural scan ...")
+        self._set_busy(True, "Preparing circuit…" if order == "exact"
+                       else "Evolving quantum circuit via O(log G) neural scan ...")
 
         self._start_execution(qasm, sim, ck, shots, temp, seed, top, compare, triple_moments=order,
                               neural_amplitudes=self.var_neural_amps.get(), one_shot=self.var_one_shot.get())
@@ -1557,6 +1612,15 @@ class SMQLLMGuiApp(_StudioJobs):
                     done = min(int(done), total)
                     self.progress.configure(mode="determinate", maximum=total, value=done)
                     self.ui.bind(self.var_status.set, Message("Sampling readout: {:,}/{:,} ({:.0f}%)", done, total, 100.0 * done / total))
+                elif kind == "exact_progress":
+                    if not self._stop_amplitudes.is_set():
+                        self.busy = "summing"
+                        self._sampling_changed()
+                        self.btn_run.configure(state="normal", text=self.ui("Stop sampling"))
+                        self.ui.bind(self.var_eta.set, payload)
+                elif kind == "exact_stopped":
+                    self._set_busy(False, "Sampling stopped")
+                    self.ui.bind(self.var_eta.set, "")
                 elif kind == "amplitude_preview":
                     self.busy = "summing"
                     self._sampling_changed()
@@ -1595,8 +1659,9 @@ class SMQLLMGuiApp(_StudioJobs):
         res["display_rows"] = rows
         has_exact_amp = res["exact_amps"] is not None
         has_exact_prob = res["exact_probs"] is not None
+        exact_only = res.get("exact_amp_map") is not None
         magnitudes = bool(res.get("magnitude_estimates"))
-        shots_only = res["llm_amp_map"] is None and not magnitudes
+        shots_only = res["llm_amp_map"] is None and not magnitudes and not exact_only
         self._update_headings()
         self.view_buttons["amplitudes"].configure(state="disabled" if shots_only else "normal")
         self.view_buttons["observables"].configure(state="disabled" if res["obs"] is None else "normal")
@@ -1606,6 +1671,9 @@ class SMQLLMGuiApp(_StudioJobs):
         if shots_only:
             self.var_view_mode.set("probabilities")
             self.tree["displaycolumns"] = ("bits", "count", "sampled_p")
+        elif exact_only:
+            self.tree["displaycolumns"] = ("bits", "count", "sampled_p", "exact_amp",
+                                           "exact_mag", "exact_phase", "exact_prob")
         elif magnitudes:
             self.tree["displaycolumns"] = ("bits", "count", "sampled_p", "llm_mag", "llm_prob")
         elif has_exact_amp:
@@ -1655,13 +1723,14 @@ class SMQLLMGuiApp(_StudioJobs):
                     f"|{r['bits']}⟩",
                     r["count"],
                     format_flex(r["sampled_p"]),
-                    format_complex(r["llm_amp"]) if not magnitudes else "—",
-                    format_flex(r["llm_mag"]),
-                    format_phase_pi(r["llm_amp"]) if not magnitudes else "—",
-                    format_flex(r["llm_prob"]),
+                    format_complex(r["llm_amp"]) if r["llm_amp"] is not None else "—",
+                    format_flex(r["llm_mag"]) if r["llm_mag"] is not None else "—",
+                    format_phase_pi(r["llm_amp"]) if r["llm_amp"] is not None else "—",
+                    format_flex(r["llm_prob"]) if r["llm_prob"] is not None else "—",
                     format_complex(r["exact_amp"]) if r["exact_amp"] is not None else "—",
                     format_flex(r["exact_mag"]) if r["exact_mag"] is not None else "—",
                     format_flex(r["exact_prob"]) if r["exact_prob"] is not None else "—",
+                    format_phase_pi(r["exact_amp"]) if r["exact_amp"] is not None else "—",
                 ),
             )
 
@@ -1742,9 +1811,10 @@ class SMQLLMGuiApp(_StudioJobs):
         rows = res.get("display_rows") or self._collect_display_rows(res)
         if not rows:
             return
-        has_exact = any(r["exact_mag"] is not None for r in rows)
+        exact_only = res.get("exact_amp_map") is not None
+        has_exact = not exact_only and any(r["exact_mag"] is not None for r in rows)
         ymax = max(
-            max(r["llm_mag"], r["exact_mag"] or 0.0) for r in rows
+            max(r["llm_mag"] or 0.0, r["exact_mag"] or 0.0) for r in rows
         ) * 1.18 or 1.0
         absolute = res.get("triple_moments") is not None
         ymax = min(ymax if absolute else max(ymax, 0.2), 1.15)
@@ -1782,9 +1852,8 @@ class SMQLLMGuiApp(_StudioJobs):
 
         for i, r in enumerate(rows):
             x0 = left + i * slot + slot * 0.12
-            # LLM amplitude bar (colored by quantum phase!)
-            lmag = r["llm_mag"]
-            lph = r["llm_phase"]
+            lmag = r["exact_mag" if exact_only else "llm_mag"]
+            lph = r["exact_phase" if exact_only else "llm_phase"]
             lcol = THEME["accent"] if lph is None else phase_to_hex(lph, s_pct=85.0, l_pct=48.0)
             y_llm = top + ph - (ph * lmag / ymax)
             c.create_rectangle(
@@ -1863,7 +1932,8 @@ class SMQLLMGuiApp(_StudioJobs):
         if not res.get("magnitude_estimates"):
             self._draw_phase_wheel(c, w - 54, top + 54, 28)
         c.create_rectangle(w - 95, top + 108, w - 83, top + 118, fill=THEME["accent"], outline=THEME["accent_hi"])
-        c.create_text(w - 78, top + 113, text=self.ui("LLM |ψ|"), anchor="w", fill=THEME["text"], font=("Sans", 8))
+        c.create_text(w - 78, top + 113, text=self.ui("Exact |ψ|" if exact_only else "LLM |ψ|"),
+                      anchor="w", fill=THEME["text"], font=("Sans", 8))
         if has_exact:
             c.create_rectangle(w - 95, top + 124, w - 83, top + 134, fill=THEME["accent_dim"], outline=THEME["exact_bar"])
             c.create_text(w - 78, top + 129, text=self.ui("Exact |ψ|"), anchor="w", fill=THEME["text"], font=("Sans", 8))
@@ -1876,7 +1946,7 @@ class SMQLLMGuiApp(_StudioJobs):
         series = [("Sampled", "sampled_p", THEME["sample_bar"])]
         if not shots_only:
             series.insert(0, ("LLM |ψ|²", "llm_prob", THEME["accent"]))
-        if res["exact_probs"] is not None:
+        if res["exact_probs"] is not None or res.get("exact_amp_map") is not None:
             series.append(("Exact |ψ|²", "exact_prob", THEME["exact_bar"]))
         ymax = max(r[key] or 0.0 for r in rows for _, key, _ in series) * 1.15 or 1.0
 
