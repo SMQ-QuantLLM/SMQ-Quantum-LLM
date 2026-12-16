@@ -539,9 +539,23 @@ def _sample_counts_from_state(
     batch: int = 1024,
     triple_moments: int | None = None,
     triple_coherent: bool = False,
+    triple_sweeps: int | None = None,
+    sign_info: list | None = None,
 ) -> dict[str, int]:
     """Sample in wire order, using geometric parity constraints where available."""
     temp = max(temperature, 1e-6)
+    sign_sampler = None
+    if triple_sweeps is not None:
+        if type(triple_sweeps) is not int or triple_sweeps < 1:
+            raise ValueError("triple_sweeps must be a positive integer")
+        if triple_coherent:
+            raise ValueError("Choose either triple_coherent or triple_sweeps")
+        from .triple_sampling import SignReadout, sign_readout
+        if triple_moments is None:
+            triple_moments = 5
+
+        def sign_sampler(reg):
+            return sign_readout(model, reg, triple_sweeps, temp)
     if sample_progress_cb is not None:
         sample_progress_cb(0, int(shots))
 
@@ -560,9 +574,14 @@ def _sample_counts_from_state(
                 readout = local[1].sampling_view(
                     triple_moments, coherent=triple_coherent,
                     correction=getattr(model, "triple_correction", None),
+                    sign_sampler=sign_sampler,
                 )
                 from .triple_householder import HouseholderReadout
-                if temp == 1. and isinstance(readout, HouseholderReadout):
+                signs = sign_sampler is not None and isinstance(readout, SignReadout)
+                if signs and sign_info is not None:
+                    sign_info.append(dict(sweeps=readout.sweeps, crossings=readout.crossings,
+                                          pairs=readout.pairs, factor_bytes=readout.factor_bytes))
+                if signs or (temp == 1. and isinstance(readout, HouseholderReadout)):
                     direct[id(local[1])] = readout
                     eff_batch = min(eff_batch, readout.draw_batch)
                     continue
@@ -572,7 +591,7 @@ def _sample_counts_from_state(
                 samplers[id(local[1])] = _GeometrySampler(
                     model, local, temp, readout=readout, enforce_parities=use_triple
                 )
-    # Keep a single NumPy stream across QR registers so identical
+    # Keep a single NumPy stream across direct registers so identical
     # subcircuits get independent draws. Other samplers use the Torch RNG.
     if direct:
         rng = np.random.default_rng(gen.initial_seed())

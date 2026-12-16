@@ -459,13 +459,18 @@ class LLMQuantumSimulator:
         simplify_window: int | None = None,
         triple_moments: int | None = None,
         triple_coherent: bool = False,
+        triple_sweeps: int | None = None,
     ) -> dict[str, int]:
-        """Both Triple modes try global parity and coherent amplitude groups.
+        """Triple modes try global parity and coherent amplitude groups.
 
         triple_moments allows local moments of that order when necessary.
         triple_coherent uses the full sign sum instead, which can take
         exponential time. At unit temperature, a Householder QR plan samples
-        the fitted gates directly. Other paths retain the neural readout.
+        the fitted gates directly. triple_sweeps enables sign sampling from
+        the one-pass plan. It draws directly when suffix factors fit, otherwise
+        it uses that many finite sweeps per shot. Projection and finite
+        sweeps can introduce bias. Incompatible plans retain the requested
+        moment order (default 5) and any proven parity checks.
         """
         if triple_coherent and triple_moments is not None:
             raise ValueError("Choose either triple_coherent or triple_moments")
@@ -489,6 +494,7 @@ class LLMQuantumSimulator:
             state=state,
             triple_moments=triple_moments,
             triple_coherent=triple_coherent,
+            triple_sweeps=triple_sweeps,
         )
 
     def execute_qasm(
@@ -505,6 +511,7 @@ class LLMQuantumSimulator:
         simplify_window: int | None = None,
         triple_moments: int | None = None,
         triple_coherent: bool = False,
+        triple_sweeps: int | None = None,
     ) -> dict[str, int]:
         qc, n = circuit_from_qasm(qasm)
         return self.execute(
@@ -521,6 +528,7 @@ class LLMQuantumSimulator:
             simplify_window=simplify_window,
             triple_moments=triple_moments,
             triple_coherent=triple_coherent,
+            triple_sweeps=triple_sweeps,
         )
 
     def expectation_z(

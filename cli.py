@@ -169,9 +169,12 @@ def cmd_qasm(args) -> None:
         simplify=args.simplify,
         simplify_window=args.simplify_window,
         triple_moments=args.triple_moments,
+        triple_sweeps=args.triple_sweeps,
     )
     label = ("LLM-sampled" if args.triple_moments is None else
              f"approximate Triple sampling, local order {args.triple_moments} if needed")
+    if args.triple_sweeps is not None:
+        label = f"Triple sign sampling, up to {args.triple_sweeps} sweeps if needed"
     print(f"{n} qubits, {n_gates:,} gates, {args.shots} shots ({label}):")
     for b, c in list(counts.items())[: args.top]:
         print(f"  {b}: {c} ({c / args.shots:.4f})")
@@ -405,6 +408,10 @@ def main() -> None:
     q.add_argument(
         "--triple-moments", type=int, default=None, metavar="ORDER",
         help="try global parity sampling, then local moments of this order (typically 4 or 5)",
+    )
+    q.add_argument(
+        "--triple-sweeps", type=int, default=None, metavar="N",
+        help="try one-pass sign sampling before local moments, with N approximate sweeps for wide boundaries",
     )
     q.add_argument("--temperature", type=float, default=1.0)
     q.add_argument("--seed", type=int, default=42)

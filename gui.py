@@ -222,6 +222,7 @@ SAMPLING_MODES = {
     "Standard": None,
     "Triple approx. · Order 4": 4,
     "Triple approx. · Order 5": 5,
+    "Triple · Sign sampling": "signs",
 }
 
 
@@ -419,6 +420,8 @@ class _StudioJobs:
 
                 # Sample measurement shots from the already-evolved state
                 sampling = True
+                use_signs = triple_moments == "signs"
+                sign_info = []
                 counts = _sample_counts_from_state(
                     sim.model,
                     n,
@@ -428,7 +431,9 @@ class _StudioJobs:
                     sim.device,
                     sample_progress_cb=_sample_prog,
                     state=state,
-                    triple_moments=triple_moments,
+                    triple_moments=5 if use_signs else triple_moments,
+                    triple_sweeps=2 if use_signs else None,
+                    sign_info=sign_info,
                 )
                 sampling = False
 
@@ -441,7 +446,24 @@ class _StudioJobs:
                     parity = [reg.parity_info for reg in registers if getattr(reg, "_parity", None) is not None]
                     notes = ["Triple direct sampling · Parity readout"]
                     if views or parity:
-                        notes = [Message("Triple approximate sampling · Order {} · Fidelity unknown", triple_moments)]
+                        notes = [Message("Triple approximate sampling · Order {} · Fidelity unknown",
+                                         5 if use_signs else triple_moments)]
+                    if sign_info:
+                        res["sign_info"] = sign_info
+                        if not (views or parity):
+                            notes = []
+                        direct = [s for s in sign_info if not s["sweeps"]]
+                        if direct:
+                            notes.append(Message("Triple sign sampling · Suffix factors {:,} bytes",
+                                                 sum(s["factor_bytes"] for s in direct)))
+                        sweeps = max(s["sweeps"] for s in sign_info)
+                        if sweeps:
+                            notes.append(Message("Approximate sign sampling · {} sweeps per shot", sweeps))
+                        notes.append(Message("Shots · {:,} projected crossings · {:,} fitted CZ pairs · Fidelity unknown",
+                                             sum(s["crossings"] for s in sign_info),
+                                             sum(s["pairs"] for s in sign_info)))
+                    if use_signs and views:
+                        notes.append("Sign sampling unavailable · Using local moments")
                     if parity:
                         width = max(info["largest_support"] for info in parity)
                         error = max(info["relative_operator_error_bound"] for info in parity)

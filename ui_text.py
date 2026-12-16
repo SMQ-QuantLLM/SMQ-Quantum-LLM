@@ -6,6 +6,8 @@ SAMPLING_TIP = (
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
     "One-pass projection can approximate interactions when the sum needs multiple passes. "
     "Accuracy may be low. Turn it off to stream the full sum with a provisional |ψ| preview."
+    " Sign sampling uses its own one-pass plan and may approximate crossings even when amplitude "
+    "projection is off. Wide boundaries use two approximate sweeps per shot."
 )
 
 ZH_CN = {
@@ -51,10 +53,18 @@ ZH_CN = {
     "Standard": "标准",
     "Triple approx. · Order 4": "Triple 近似采样 · 四阶",
     "Triple approx. · Order 5": "Triple 近似采样 · 五阶",
+    "Triple · Sign sampling": "Triple · 符号采样",
+    "Triple sign sampling · Suffix factors {:,} bytes": "Triple 符号采样 · 后缀因子 {:,} 字节",
+    "Approximate sign sampling · {} sweeps per shot": "近似符号采样 · 每次采样扫描 {} 轮",
+    "Shots · {:,} projected crossings · {:,} fitted CZ pairs · Fidelity unknown":
+        "采样 · 已投影 {:,} 个交叉点 · 已拟合 {:,} 对 CZ 门 · 保真度未知",
+    "Sign sampling unavailable · Using local moments": "符号采样不可用 · 使用局部矩",
     SAMPLING_TIP: (
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
         "若完整求和需要多次计算，单次投影会近似处理部分相互作用，精度可能较低。"
         "关闭此选项可流式计算完整的和，并预览临时的 |ψ| 估算值。"
+        "符号采样使用独立的单次投影方案，即使关闭振幅投影，也可能近似处理部分交叉点。"
+        "当边界过宽时，每次采样进行两轮近似扫描。"
     ),
     "Compare with exact simulator": "与精确模拟结果比较",
     "Neural amplitude estimates": "神经网络振幅估算",

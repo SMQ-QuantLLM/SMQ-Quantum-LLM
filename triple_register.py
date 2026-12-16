@@ -82,7 +82,7 @@ class TripleRegister(TensorRegister):
             return self.geometry.readout_batch
         return max(1, (self.budget - self.storage) // (128 * self.n))
 
-    def sampling_view(self, moment_order=None, *, coherent=False, correction=None):
+    def sampling_view(self, moment_order=None, *, coherent=False, correction=None, sign_sampler=None):
         """Try global readout before either local moments or a full sign sum."""
         if moment_order is None and not coherent:
             return self
@@ -138,6 +138,12 @@ class TripleRegister(TensorRegister):
                 RuntimeWarning, stacklevel=3,
             )
             return self
+
+        if sign_sampler is not None:
+            view = sign_sampler(self)
+            if view is not None:
+                return view
+            reason = f"{reason}. No compatible sign sampler fits the workspace and parity checks"
 
         from .triple_moments import TripleMoments
 
