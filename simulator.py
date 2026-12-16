@@ -578,7 +578,9 @@ class LLMQuantumSimulator:
 
         With allow_estimates, the jump publishes a replayable integer including
         seeded, ordered shots for archive requests. Wide circuits can use bounded
-        sampling and mark approximations in result.projected. With estimates
+        sampling and mark approximations in result.projected. When result.probable_half
+        is true, the shots are conditioned on the estimated upper half of basis
+        probabilities. Amplitudes retain their original scale. With estimates
         disabled the callback receives the clock address and None.
         The return value is the completed record. Replay never invokes the clock.
         """

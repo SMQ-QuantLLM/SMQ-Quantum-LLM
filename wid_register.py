@@ -28,8 +28,10 @@ _PROJECTED_END = b"WID\x05"
 _PROJECTED_RANKED = b"WID\x06"
 _RANKED_SHOTS = b"WID\x07"
 _PROJECTED_RANKED_SHOTS = b"WID\x08"
-_RANKINGS = (_RANKED, _PROJECTED_RANKED)
-_ARCHIVES = (_RANKED_SHOTS, _PROJECTED_RANKED_SHOTS)
+_HALF_RANKED = b"WID\x09"
+_HALF_RANKED_SHOTS = b"WID\x0a"
+_RANKINGS = (_RANKED, _PROJECTED_RANKED, _HALF_RANKED)
+_ARCHIVES = (_RANKED_SHOTS, _PROJECTED_RANKED_SHOTS, _HALF_RANKED_SHOTS)
 _RECORDS = (_END, _PROJECTED_END) + _RANKINGS + _ARCHIVES
 _LAYOUT = struct.Struct(">QQ")  # input byte length, qubits
 _ARCHIVE_LAYOUT = struct.Struct(">QQQ")  # input byte length, qubits, ranked rows
@@ -46,6 +48,7 @@ class WidResult:
     counts: dict[str, int]
     amplitudes: dict[str, complex]
     projected: bool = False
+    probable_half: bool = False
 
     @property
     def top_only(self):
@@ -224,8 +227,12 @@ class WidOracle:
                                  on_calculating=launch if start_clock and clock is None else None)
         del circuit
         address = source if clock is None else lambda: clock.result()[0]
-        value = _sample_ranked(factors, gates, n, shots, seed, top, draws,
-                               self.input_bits // 8, address)
+        if allow_estimates:
+            value = _seeded_record(factors, gates, n, shots, seed, top, draws,
+                                   self.input_bits // 8, address, packed_digits=False)
+        else:
+            value = _sample_ranked(factors, gates, n, shots, seed, top, draws,
+                                   self.input_bits // 8, address)
         del factors, gates
         if clock is not None:
             # The archive already contains the jumped address. A compact
@@ -573,9 +580,28 @@ def _rank_outputs(candidates, n, limit):
     return words, np.array([amp for _, _, amp in best], dtype=">c16")
 
 
+def _probable_half_cutoff(magnitudes, n):
+    """Estimate the median over basis words from probability-weighted draws.
+
+    For X drawn with probability p, E[1{p(X) >= t} / (2**n * p(X))]
+    counts the fraction of all words above t, for t > 0. Scaling amplitudes
+    before squaring keeps the estimate usable beyond 1024 wires.
+    """
+    ordered = np.sort(magnitudes)[::-1]
+    if not np.all(np.isfinite(ordered)) or not ordered[0]:
+        raise FloatingPointError("Cannot estimate the Wid probability cutoff from these amplitudes.")
+    with np.errstate(divide="ignore", over="ignore"):
+        weights = (1. / np.ldexp(ordered, n // 2))**2
+    if n % 2:
+        weights *= .5
+    rank = np.searchsorted(np.cumsum(weights), len(ordered) / 2)
+    # Sparse output can have fewer than half the basis words populated.
+    return ordered[rank] if rank < len(ordered) else 0.
+
+
 def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *, packed_digits):
     """Reconstruct the oracle record from packed digits or bounded group distributions."""
-    from .wid_jump import _bits_for_words, _draw_indices
+    from .wid_jump import _bits_for_words, _draw_indices, _PathPopulation
 
     # Equal programs share digits, but every group has its own RNG column.
     tables = {}
@@ -588,14 +614,17 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
 
     rng = np.random.default_rng(seed % (1 << 64))
     projected = not packed_digits and any(group.projected for _, group in factors)
+    probable_half = projected and any(isinstance(group.basis, _PathPopulation) for _, group in factors)
+    cutoff = None
     archive = bytearray()
     candidates = {}
     stride = (n + 7) // 8
     # Conditional groups consume extra random numbers between batches.
     # Match the oracle's boundaries and reuse the same population throughout.
     batch = _draw_batch(n, packed_digits)
-    for start in range(0, draws, batch):
-        rows = min(batch, draws - start)
+    remaining = draws
+    while remaining:
+        rows = min(batch, max(256, remaining) if probable_half else remaining)
         uniforms = rng.random((rows, len(factors)))
         bits = np.zeros((rows, n), np.uint8)
         amps = np.ones(rows, complex)
@@ -613,6 +642,16 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
                 amps *= values
         if gates:
             amps *= _apply_suffix(bits, gates, with_phase=True)
+        if probable_half:
+            # Condition the joint word, once, after all groups interfere. The
+            # proposals already carry Born weights. Keep ties and draw fresh
+            # proposals to replace rejections without cloning the winners.
+            magnitudes = np.abs(amps)
+            if cutoff is None:
+                cutoff = _probable_half_cutoff(magnitudes, n)
+            keep = np.flatnonzero(magnitudes >= cutoff)[:remaining]
+            bits, amps = bits[keep], amps[keep]
+        remaining -= len(amps)
         packed = np.packbits(bits, axis=1)
         if shots:
             archive.extend(memoryview(packed).cast("B"))
@@ -620,7 +659,8 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
         _, first = np.unique(packed if stride == 1 else packed.view(f"V{stride}"), return_index=True)
         for i in first:
             candidates.setdefault(int.from_bytes(packed[i], "big"), complex(amps[i]))
-    return _finish_ranked(candidates, archive, n, top, size, address, projected=projected)
+    return _finish_ranked(candidates, archive, n, top, size, address,
+                          projected=projected, probable_half=probable_half)
 
 
 def _draw_batch(n, packed_digits=False):
@@ -661,7 +701,7 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
     return _finish_ranked(candidates, archive, n, top, size, address, projected=projected)
 
 
-def _finish_ranked(candidates, archive, n, top, size, address, *, projected):
+def _finish_ranked(candidates, archive, n, top, size, address, *, projected, probable_half=False):
     from .wid_jump import WID_LEADERS
 
     words, amps = _rank_outputs(candidates, n, min(top, WID_LEADERS))
@@ -670,10 +710,10 @@ def _finish_ranked(candidates, archive, n, top, size, address, *, projected):
     if callable(address):
         address = address()
     if not archive:
-        return _ranked_record(n, words, amps, projected=projected)
+        return _ranked_record(n, words, amps, projected=projected, probable_half=probable_half)
     payload = _ARCHIVE_LAYOUT.pack(size, n, len(amps)) + words + amps.tobytes()
-    return _pack(_PROJECTED_RANKED_SHOTS if projected else _RANKED_SHOTS,
-                 payload + archive + address.to_bytes(size, "big"))
+    tag = _PROJECTED_RANKED_SHOTS if projected else _RANKED_SHOTS
+    return _pack(_HALF_RANKED_SHOTS if probable_half else tag, payload + archive + address.to_bytes(size, "big"))
 
 
 def _readout(factors, gates, n, shots, seed, top, size, address,
@@ -747,13 +787,14 @@ def _seal(data, size, n, address, *, projected=False):
     return int.from_bytes(data, "big")
 
 
-def _ranked_record(n, packed_rows, amps, *, projected=False):
+def _ranked_record(n, packed_rows, amps, *, projected=False, probable_half=False):
     """Seal only the selected words and their complex coefficients, in rank order."""
     count = len(amps)
     if not count or len(packed_rows) != count * ((n + 7) // 8):
         raise ValueError("Invalid number of ranked states")
     data = _LAYOUT.pack(n, count) + packed_rows + np.asarray(amps, dtype=">c16").tobytes()
-    return _pack(_PROJECTED_RANKED if projected else _RANKED, data)
+    tag = _PROJECTED_RANKED if projected else _RANKED
+    return _pack(_HALF_RANKED if probable_half else tag, data)
 
 
 def _archive_fields(register):
@@ -813,7 +854,7 @@ def read_run(register: int) -> WidResult:
     tag = _tag(index(register))
     if tag in _RANKINGS:
         amplitudes = read_top(register, limit=None)
-        return WidResult("", 0, len(amplitudes), (), {}, amplitudes, tag == _PROJECTED_RANKED)
+        return WidResult("", 0, len(amplitudes), (), {}, amplitudes, tag != _RANKED, tag == _HALF_RANKED)
     if tag in _ARCHIVES:
         size, n, count, ranked, values, packed, clock = _archive_fields(register)
         start = advance(8 * size, clock, 1)
@@ -836,7 +877,7 @@ def read_run(register: int) -> WidResult:
             counts = Counter(words)
         counts = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
         amps = _decode_ranking(n, count, ranked, values)
-        return WidResult(qasm, seed, top, words, counts, amps, tag == _PROJECTED_RANKED_SHOTS)
+        return WidResult(qasm, seed, top, words, counts, amps, tag != _RANKED_SHOTS, tag == _HALF_RANKED_SHOTS)
     if tag not in (_END, _PROJECTED_END):
         raise ValueError("Expected a completed Wid record")
     data = _unpack(register, tag)

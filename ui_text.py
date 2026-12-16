@@ -11,7 +11,8 @@ SAMPLING_TIP = (
     "without sampling. For compatible circuits, Wid reconstructs the entire ordered shot archive "
     "from the coupled amplitudes and seed. If the inverse is "
     "too large, Wid can use reduced precision, echo resampling or a finite path sample. "
-    "A finite sample can miss the true leaders. "
+    "The finite path sampler draws from the estimated upper half of outcomes by probability. "
+    "Its shot frequencies are conditional. Displayed amplitudes keep their original scale. "
     "Paste a completed 0x register to display its stored results. "
     "Wide sums stream and can take exponential time. "
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
@@ -90,6 +91,8 @@ ZH_CN = {
     "Computing Wid Step…": "正在计算 Wid 步进…",
     "Wid Step · Approximate · Samples ranked by estimated probability":
         "Wid 步进 · 近似结果 · 样本按估算概率排序",
+    "Wid Step · Approximate · Shots conditioned on the estimated upper half":
+        "Wid 步进 · 近似结果 · 仅从估算概率排名前 50% 的结果中采样",
     "Estimated amplitude": "估算振幅",
     "Estimated phase": "估算相位",
     "Estimated probabilities": "估算概率",
@@ -119,7 +122,8 @@ ZH_CN = {
         "“仅显示概率最高的态”最多保存 16 个入选态及其振幅，不保存每次采样的结果。"
         "Wid 步进默认对所有干涉路径求和，耗时可能呈指数增长。启用“允许估算”后会先尝试耦合求逆。"
         "仅显示概率最高的态时可直接返回振幅。对于兼容的电路，Wid 可根据耦合振幅和随机种子重建全部有序采样记录。"
-        "若求逆超出可用空间，可使用较低精度、回波重采样或有限路径采样。有限次采样可能遗漏概率最高的态。"
+        "若求逆超出可用空间，可使用较低精度、回波重采样或有限路径采样。"
+        "有限路径采样仅从估算概率排名前 50% 的结果中抽取样本。采样频率为条件频率，显示的振幅保留原始尺度。"
         "粘贴已完成的 0x 寄存器即可显示已存储的结果。"
         "大规模求和采用流式处理，耗时可能呈指数增长。"
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"

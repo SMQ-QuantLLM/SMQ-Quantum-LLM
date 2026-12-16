@@ -335,7 +335,9 @@ class _StudioJobs:
 
     @staticmethod
     def _wid_result(value, result, started):
-        if result.projected:
+        if result.probable_half:
+            note = "Wid Step · Approximate · Shots conditioned on the estimated upper half"
+        elif result.projected:
             note = "Wid Step · Approximate · Samples ranked by estimated probability"
         else:
             note = ("Wid Step · Top states only" if result.top_only
