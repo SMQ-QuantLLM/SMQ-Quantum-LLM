@@ -273,6 +273,7 @@ ZH_CN = {
         "启用神经网络振幅估算，以流式方式进行复数求和。",
     "Absolute amplitudes": "绝对振幅",
     "Amplitudes from the completed Householder basis": "使用完整的豪斯霍尔德基计算振幅",
+    "Triple · Direct Born sampling from learned gates": "Triple · 从学习到的量子门直接进行玻恩采样",
     "Absolute amplitudes from fitted gates": "由拟合量子门计算的绝对振幅",
     "exact statevector skipped (n={} > 20)": "已跳过精确态矢量计算（n={} > 20）",
     "Triple sampling failed. {}": "Triple 采样失败。{}",

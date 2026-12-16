@@ -106,9 +106,35 @@ def _fused_local(n, ops):
             yield q, -1, matrix
 
 
+def _matrix_cross(left, right, a, b, op):
+    """Expand a raw pair as sum_ij |i><j| times its four partner matrices."""
+    def apply(block, bit, actions):
+        pairs = block.reshape(-1, 2, bit * block.shape[1])
+        return np.einsum("sij,ajc->aics", actions, pairs).reshape(len(block), -1)
+
+    partner = op.reshape(2, 2, 2, 2).transpose(0, 2, 1, 3).reshape(4, 2, 2)
+    x = apply(left, a, np.eye(4).reshape(4, 2, 2))
+    y = apply(right, b, partner)
+    if len(left) <= len(right):
+        q, r = np.linalg.qr(x, mode="reduced")
+        return np.ascontiguousarray(q), y @ r.T
+    q, r = np.linalg.qr(y, mode="reduced")
+    return x @ r.T, np.ascontiguousarray(q)
+
+
+def _matrix_pair(coefficients, a, b, op):
+    lo, hi = sorted((a, b))
+    pairs = coefficients.reshape(-1, 2, hi // (2 * lo), 2, lo)
+    rows = np.moveaxis(pairs, (1, 3) if a > b else (3, 1), (0, 1))
+    np.einsum("abij,ij...->ab...", op.reshape(2, 2, 2, 2), rows, out=rows)
+
+
 def _full_update(coefficients, strides, a, b, op):
     """A complete basis lets CZ act directly on the shared column labels."""
     if b >= 0:
+        if np.ndim(op):
+            _matrix_pair(coefficients, strides[a], strides[b], op)
+            return
         lo, hi = sorted((strides[a], strides[b]))
         coefficients.reshape(-1, 2, hi // (2 * lo), 2, lo)[:, 1, :, 1, :] *= -1
         return
@@ -132,9 +158,11 @@ def _evolve(n, cut, ops):
     for a, b, op in _fused_local(n, ops):
         h, i = wires[a]
         if b >= 0:
-            phase *= op
+            if not np.ndim(op):
+                phase *= op
             g, j = wires[b]
-            if coefficients is None and h != g and 2 * blocks[small].shape[1] == width:
+            terms = 4 if np.ndim(op) else 2
+            if coefficients is None and h != g and terms * blocks[small].shape[1] >= width:
                 # The next QR would return a square basis. Choose the identity
                 # instead and transfer the old basis to the partner once. All
                 # subsequent crossings are diagonal in these coordinates.
@@ -145,6 +173,12 @@ def _evolve(n, cut, ops):
             _full_update(coefficients, strides, a, b, op)
         elif b < 0:
             _local(blocks[h], i, op)
+        elif np.ndim(op):
+            if h == g:
+                rank = blocks[h].shape[1]
+                _matrix_pair(blocks[h], i * rank, j * rank, op)
+            else:
+                blocks[h], blocks[g] = _matrix_cross(blocks[h], blocks[g], i, j, op)
         elif h == g:
             mask = i | j
             blocks[h][(np.arange(len(blocks[h])) & mask) == mask] *= -1
@@ -290,11 +324,11 @@ class HouseholderReadout:
             prefix = 2 * prefix + bits[:, i].detach().cpu().numpy()
 
 
-def standard_columns(field, stream, available):
+def raw_columns(field, stream, available):
     """Avoid a wider paired sign sweep when the exact two-block basis fits.
 
-    Standard keeps the raw one-wire predictions, including any residual.
-    Only exact CX and CZ matrices can use this factorization.
+    Preserve every predicted matrix entry. Only exact CX and CZ can use
+    the two-term decomposition. Other interactions need four terms.
     """
     from .triple_parity import _CX, _CZ, _H
     from .vertex_field import VertexField, _min_degree
@@ -325,12 +359,18 @@ def standard_columns(field, stream, available):
         elif np.array_equal(op, _CX):
             ops.extend(((b, -1, _H), (a, b, 1.), (b, -1, _H)))
         else:
-            return None
+            ops.append((a, b, op))
     if crossings < cut:
         return None
     left, right = _evolve(n, cut, ops)
-    right /= np.sqrt(np.sum(abs(right)**2))
-    return HouseholderReadout(left, right, {}, space, complete=True)
+    norm = np.sqrt(np.sum(abs(right)**2))
+    if not np.isfinite(norm) or not norm:
+        raise ValueError("Invalid norm for the predicted blocks")
+    right /= norm
+    view = HouseholderReadout(left, right, {}, space, complete=True)
+    view.raw_crossings = crossings
+    view.error = 0.
+    return view
 
 
 def householder_readout(n, stream, available, info, constraints, correction):

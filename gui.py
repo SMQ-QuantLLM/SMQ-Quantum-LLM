@@ -497,7 +497,9 @@ class _StudioJobs:
                         qr = [info for info in parity if "householder_columns" in info]
                         if qr:
                             if len(qr) == len(registers) and temp == 1.:
-                                notes = ["Triple · Direct Born sampling from fitted gates"]
+                                notes = ["Triple · Direct Born sampling from learned gates"
+                                         if all(info.get("raw_operators") for info in qr)
+                                         else "Triple · Direct Born sampling from fitted gates"]
                             notes.append(Message("Householder QR · {} crossings · Peak columns {}",
                                                  sum(info["householder_crossings"] for info in qr),
                                                  max(info["householder_columns"] for info in qr)))
@@ -505,7 +507,8 @@ class _StudioJobs:
                             notes.append("Global parity")
                         if width:
                             notes.append(Message("Widest rotation spans {} wire{}", width, "s" if width != 1 else ""))
-                        notes.append(Message("Max per-register operator error bound {:.3g}", error))
+                        if not all(info.get("raw_operators") for info in parity):
+                            notes.append(Message("Max per-register operator error bound {:.3g}", error))
                     if views:
                         checks = sum(len(view.constraints) for view in views)
                         if checks:

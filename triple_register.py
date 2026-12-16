@@ -81,11 +81,14 @@ class TripleRegister(TensorRegister):
     def readout_batch(self):
         if self.geometry.plan is None:
             if self._standard is None and self.predicted_stream is not None:
-                from .triple_householder import standard_columns
-                self._standard = standard_columns(self.geometry, self.predicted_stream,
-                                                  self.budget - self.storage)
-                if self._standard is not None:
-                    self.storage += self._standard.nbytes
+                if hasattr(self._parity, "raw_crossings"):
+                    self._standard = self._parity
+                else:
+                    from .triple_householder import raw_columns
+                    self._standard = raw_columns(self.geometry, self.predicted_stream,
+                                                 self.budget - self.storage)
+                    if self._standard is not None:
+                        self.storage += self._standard.nbytes
             if self._standard is not None:
                 return self._standard.readout_batch
             return self.geometry.readout_batch
@@ -114,6 +117,18 @@ class TripleRegister(TensorRegister):
             self._parity, self.parity_info = triple_parity.stream_readout(
                 self.n, self._readout_stream, self.budget - self.storage, correction=correction
             )
+            # A failed unitary fit can still be read directly from the raw
+            # learned matrices. Never discard recovered support equations.
+            if (self._parity is None and "rotations" not in self.parity_info
+                    and not self.parity_info.get("constraints")):
+                from .triple_householder import raw_columns
+                view = raw_columns(self.geometry, self._readout_stream, self.budget - self.storage)
+                if view is not None:
+                    self._parity = view
+                    self.parity_info = dict(raw_operators=True, largest_support=0,
+                                            relative_operator_error_bound=0.,
+                                            householder_crossings=view.raw_crossings,
+                                            householder_columns=view.left.shape[1])
             # Keep the operators for readers without complex phases.
             self._amp_stream = self._readout_stream
             self._readout_stream = None
@@ -124,6 +139,8 @@ class TripleRegister(TensorRegister):
         if self._parity is not None:
             error = self.parity_info["relative_operator_error_bound"]
             if "householder_columns" in self.parity_info:
+                if self.parity_info.get("raw_operators"):
+                    return self._parity
                 warnings.warn(
                     "Triple Householder QR recombination retains both crossing phases. "
                     f"Estimated relative operator error bound for fitted gates {error:.3g}.",
