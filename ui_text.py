@@ -6,7 +6,12 @@ SAMPLING_TIP = (
     "Exact sampling uses circuit gates at temperature 1 and shows amplitudes for the top states. "
     "Wid Step uses Shots and Seed to sample the circuit, then ranks distinct sampled outcomes by probability. "
     "Top states only stores up to 16 of them without saving individual shots. "
-    "Wide circuits may use approximate path sampling. A finite sample can miss the true leaders. "
+    "Wid Step sums all interfering paths by default. Large sums may take exponential time. "
+    "Allow estimates first tries the coupled inverse. Top states only can return its amplitudes "
+    "without sampling. For compatible circuits, Wid reconstructs the entire ordered shot archive "
+    "from the coupled amplitudes and seed. If the inverse is "
+    "too large, Wid can use reduced precision, echo resampling or a finite path sample. "
+    "A finite sample can miss the true leaders. "
     "Paste a completed 0x register to display its stored results. "
     "Wide sums stream and can take exponential time. "
     "Triple reads amplitudes from the state used for sampling. If a sum is too large, shots are kept. "
@@ -62,6 +67,20 @@ ZH_CN = {
     "Triple · Sign sampling": "Triple · 符号采样",
     "Wid Step": "Wid 步进",
     "Top states only": "仅显示概率最高的态",
+    "Allow estimates": "允许估算",
+    "Copy jump": "复制跳转值",
+    "Copy jump · {} · No record": "复制跳转值 · {} · 无记录",
+    "Copy coupled amplitudes · {:,} states": "复制耦合振幅 · {:,} 个基态",
+    "Copy coupled archive · {:,} shots": "复制耦合存档 · {:,} 次采样",
+    "Wid Step · Coupled amplitudes and ordered shots": "Wid 步进 · 耦合振幅及按顺序保存的采样结果",
+    "Wid Step · Coupled amplitudes · Top states only": "Wid 步进 · 耦合振幅 · 仅显示概率最高的态",
+    "Wid Step · Top states only": "Wid 步进 · 仅显示概率最高的态",
+    "Wid Step · Full interference · Gate {:,} of {:,}":
+        "Wid 步进 · 完整干涉求和 · 第 {:,} 个门，共 {:,} 个门",
+    "Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time":
+        "Wid 步进 · 完整干涉求和 · 第 {:,} 块，共 2^{} 块 · 耗时可能呈指数增长",
+    "Wid Step · Full interference · Stage {:,} of {:,}":
+        "Wid 步进 · 完整干涉求和 · 第 {:,} 阶段，共 {:,} 阶段",
     "Wid Step · Ranked samples · Top states only": "Wid 步进 · 按概率排序的样本 · 仅保存入选态",
     "{:,} ranked states": "按概率排序的 {:,} 个态",
     "{:,} qubits · {:,} ranked states · {:.1f} ms": "{:,} 个量子比特 · 按概率排序的 {:,} 个态 · {:.1f} 毫秒",
@@ -98,7 +117,10 @@ ZH_CN = {
     SAMPLING_TIP: (
         "精确采样使用电路门，温度须为 1，显示采样次数最多的基态的振幅。"
         "Wid 步进按指定采样次数和随机种子采样，再按概率对不同的样本排序。"
-        "“仅显示概率最高的态”最多保存 16 个入选态及其振幅，不保存每次采样的结果。宽电路可能采用近似路径采样。有限次采样可能遗漏概率最高的态。"
+        "“仅显示概率最高的态”最多保存 16 个入选态及其振幅，不保存每次采样的结果。"
+        "Wid 步进默认对所有干涉路径求和，耗时可能呈指数增长。启用“允许估算”后会先尝试耦合求逆。"
+        "仅显示概率最高的态时可直接返回振幅。对于兼容的电路，Wid 可根据耦合振幅和随机种子重建全部有序采样记录。"
+        "若求逆超出可用空间，可使用较低精度、回波重采样或有限路径采样。有限次采样可能遗漏概率最高的态。"
         "粘贴已完成的 0x 寄存器即可显示已存储的结果。"
         "大规模求和采用流式处理，耗时可能呈指数增长。"
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"

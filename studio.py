@@ -429,6 +429,12 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.wid_top.toggled.connect(lambda: self._sampling_changed(self.sampling.currentIndex()))
         self.wid_top.hide()
         bottom.addWidget(self.wid_top, 1)
+        self.wid_estimates = Switch("Allow estimates")
+        self.wid_estimates.setChecked(False)
+        self.wid_estimates.setToolTip(SAMPLING_TIP)
+        self.wid_estimates.toggled.connect(self._mark_previous)
+        self.wid_estimates.hide()
+        bottom.addWidget(self.wid_estimates, 1)
         self.wid_copy = button("Copy register", "copy", self._copy_wid)
         self.wid_copy.hide()
         bottom.addWidget(self.wid_copy)
@@ -438,6 +444,9 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.compare.setToolTip(self.compare_tip)
         bottom.addWidget(self.settings_info)
         box.addLayout(bottom)
+        self.wid_early = button("Copy jump", "copy", self._copy_wid_jump)
+        self.wid_early.hide()
+        box.addWidget(self.wid_early)
         self.one_shot = Switch("One-pass projection")
         self.one_shot.setChecked(True)
         self.one_shot.setToolTip(SAMPLING_TIP)
@@ -451,6 +460,10 @@ class Studio(W.QMainWindow, _StudioJobs):
     def _projection_visibility(self):
         self.one_shot.setVisible(not self.neural_amps.isHidden() and self.neural_amps.isChecked())
 
+    def _copy_wid_jump(self):
+        if self._wid_early is not None:
+            W.QApplication.clipboard().setText(self._wid_early)
+
     def _copy_wid(self):
         if self._wid_value is not None:
             W.QApplication.clipboard().setText(self._wid_hex())
@@ -463,7 +476,9 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.compare.setVisible(not triple)
         self.neural_amps.setVisible(triple and not wid and mode != "exact")
         self.wid_copy.setVisible(wid)
+        self.wid_early.setVisible(wid and self._wid_early is not None)
         self.wid_top.setVisible(wid)
+        self.wid_estimates.setVisible(wid)
         for field in (self.fields[0], self.fields[3]):
             field.setEnabled(not self.busy)
         self.wid_copy.setEnabled(self._wid_value is not None and not self.busy)
@@ -1057,6 +1072,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.neural_amps.isChecked(),
             self.one_shot.isChecked(),
             self.wid_top.isChecked(),
+            self.wid_estimates.isChecked(),
             *(x.text() for x in self.fields),
         )
 
@@ -1089,6 +1105,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.neural_amps,
             self.one_shot,
             self.wid_top,
+            self.wid_estimates,
             *self.fields,
         ):
             widget.setEnabled(not kind)
@@ -1116,6 +1133,9 @@ class Studio(W.QMainWindow, _StudioJobs):
         wid = order == "wid"
         if self.busy or (self.sim is None and not wid):
             return
+        if wid:
+            self._wid_early = None
+            self.wid_early.hide()
         text = self.editor.toPlainText()
         if order == "wid" and text.lstrip().startswith(("0x", "0X")):
             self.running_revision = self._snapshot()
@@ -1157,6 +1177,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             neural_amplitudes=not wid and self.neural_amps.isChecked(),
             one_shot=not wid and self.one_shot.isChecked(),
             wid_top_only=wid and self.wid_top.isChecked(),
+            wid_estimates=wid and self.wid_estimates.isChecked(),
         )
 
     def _progress(self, payload, sampling=False):
@@ -1234,6 +1255,10 @@ class Studio(W.QMainWindow, _StudioJobs):
                     self._status(value, BLUE)
                     self.ui.bind(self.activity.setText,
                                  Message("{} elapsed", format_duration(time.perf_counter() - self.started)))
+            elif kind == "wid_jump":
+                self._wid_early, caption = value
+                self.ui.bind(self.wid_early.setText, caption)
+                self.wid_early.show()
             elif kind == "wid_position":
                 self._wid_value, self._wid_width, summary, note = value
                 self._busy("", summary)

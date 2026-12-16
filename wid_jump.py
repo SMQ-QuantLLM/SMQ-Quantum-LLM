@@ -30,12 +30,16 @@ except ImportError:
         return pow(base, -1, modulus)
 
 
+class WidWorkspaceExceeded(ValueError):
+    """The packed inverse would exceed the available working storage."""
+
+
 def _check(need, budget):
     if need > budget:
         estimate = (f"{(need + 1048575) >> 20:,} MiB" if need < 1 << 50
                     else f"at least 2^{need.bit_length() - 1} bytes")
-        raise ValueError(f"Wid Step workspace estimate is {estimate}. "
-                         f"The current budget is {budget >> 20:,} MiB.")
+        raise WidWorkspaceExceeded(f"Wid Step workspace estimate is {estimate}. "
+                                   f"The current budget is {budget >> 20:,} MiB.")
 
 
 def _gates(circuit):
@@ -571,15 +575,19 @@ def strongest_products(factors, n, limit):
     return [(word, complex(a * num / den, b * num / den)) for _, word, a, b in best]
 
 
-def _factor_program(circuit, budget, progress_cb, gate_cb, clock_bits, ranked):
+def _factor_program(circuit, budget, progress_cb, gate_cb, clock_bits, ranked, *, seeded=False):
     """Compile the transition polynomial, without inverting or reading it."""
-    groups = _groups(circuit, progress_cb, gate_cb, ranked=ranked)
+    groups = _groups(circuit, progress_cb, gate_cb, ranked=ranked or seeded)
     keys = {}
     layouts = []
     refs = []
     for wires, ops in groups:
         key = tuple(ops)
         if key not in keys:
+            if seeded:
+                ops = _seeded_program(ops, len(wires))
+                if ops is None:
+                    return None
             keys[key] = len(layouts)
             layouts.append(_layout(ops, len(wires), budget))
         refs.append((wires, keys[key]))
@@ -603,11 +611,15 @@ def jump_factors(circuit, budget, progress_cb=None, gate_cb=None, *, ranked=Fals
     return read(invert(denominator, mpz(1) << width))
 
 
-def coupled_factors(circuit, budget, source, clock_bits, *, ranked=False, progress=None):
-    """Jump the submitted request and its interference polynomial together."""
+def coupled_factors(circuit, budget, source, clock_bits, *, ranked=False, progress=None,
+                    seeded=False):
+    """Jump the request and interference polynomial. Seeded replay needs the oracle's draw order."""
     if ranked:
         return _ranked_inverse(circuit, budget, source, clock_bits, progress)
-    denominator, width, read = _factor_program(circuit, budget, None, None, clock_bits, ranked)
+    program = _factor_program(circuit, budget, None, None, clock_bits, ranked, seeded=seeded)
+    if program is None:
+        return None
+    denominator, width, read = program
     address, value = _coupled_inverse(denominator, width, source, clock_bits)
     return address, read(value)
 
@@ -718,12 +730,41 @@ def _path_transition(name, params, arity):
 
 # Coalesce more paths when they fit. This is shared across groups and does
 # not grow with the width of the circuit, shot count or number of winners.
-_ROW_BYTES = 64 << 20
+_ROW_BYTES = 256 << 20
 
 
-def _mix_rows(table, ops, n):
+def _mix_rows(table, ops, n, progress=None):
     """Vectorized version of the sparse transition sum over binary columns."""
-    for name, qs, params in ops:
+    pos = 0
+    while pos < len(ops):
+        if progress:
+            progress("gates", pos, len(ops), pos, len(ops))
+        name, qs, params = ops[pos]
+        pos += 1
+        if len(qs) == 1:
+            # Fuse up to four adjacent local gates. Each tile sees the
+            # same small unitary, so a layer needs fewer memory passes.
+            u = _local_unitary(name, params, 2)
+            last = qs[0]
+            while pos < len(ops) and len(u) < 16 and ops[pos][1] == (last + 1,):
+                g, _, p = ops[pos]
+                u = np.kron(u, _local_unitary(g, p, 2))
+                last += 1
+                pos += 1
+            u = u.astype(table.dtype, copy=False)
+            stride = 1 << (n - 1 - last)
+            view = table.reshape(-1, len(u), stride)
+            columns = min(stride, (1 << 17) // len(u))
+            batch = (1 << 17) // (len(u) * columns)
+            for j in range(0, len(view), batch):
+                block = view[j:j+batch]
+                if stride == 1:
+                    block[:, :, 0] = block[:, :, 0] @ u.T
+                else:
+                    for k in range(0, stride, columns):
+                        tile = block[:, :, k:k+columns]
+                        tile[:] = u @ tile
+            continue
         columns, a, b = _matrix(name, params, len(qs))
         rows = []
         for code in range(len(columns)):
@@ -737,6 +778,17 @@ def _mix_rows(table, ops, n):
                 z = complex(x*a/b, y*a/b)
                 if z != 1:
                     row *= z
+            continue
+        if name in ("CX", "CCX", "SWAP", "CSWAP"):
+            # These permutations consist of disjoint swaps. Leave fixed
+            # points in place and exchange the other rows a tile at a time.
+            for src, ((dst, _, _),) in enumerate(columns):
+                if src < dst:
+                    with np.nditer((rows[src], rows[dst]), flags=["external_loop", "buffered"],
+                                   op_flags=[["readwrite"], ["readwrite"]],
+                                   buffersize=1 << 16) as tiles:
+                        for left, right in tiles:
+                            left[:], right[:] = right, left.copy()
             continue
         merged = [None] * len(columns)
         for src, col in enumerate(columns):
@@ -771,10 +823,10 @@ class _CoherentRows:
     cache before allocating it and never form a joint table across groups.
     """
 
-    def __init__(self, n, state, num, den, remaining, tail):
+    def __init__(self, n, state, num, den, remaining, tail, dtype):
         self.n = n
         self.low = min(6, n)
-        self.rows = np.zeros((1 << (n - self.low), 1 << self.low), complex)
+        self.rows = np.zeros((1 << (n - self.low), 1 << self.low), dtype)
         self.rows.ravel()[list(state)] = [complex(x*num/den, y*num/den) for x, y in state.values()]
         self.deferred = []
         early = list(remaining)
@@ -782,13 +834,16 @@ class _CoherentRows:
             (self.deferred if op[1][0] >= n - self.low else early).append(op)
         _mix_rows(self.rows.reshape((1,) + (2,)*n), early, n)
         r, i = self.rows.real, self.rows.imag
-        self.cdf = np.cumsum(np.einsum('ij,ij->i', r, r) + np.einsum('ij,ij->i', i, i))
+        # Even with single-precision intermediates, accumulate probability
+        # in double precision so small intervals stay selectable.
+        self.cdf = np.cumsum(np.einsum('ij,ij->i', r, r, dtype=float)
+                             + np.einsum('ij,ij->i', i, i, dtype=float))
 
     def draw(self, rng, first):
         thresholds = np.minimum(first * self.cdf[-1], np.nextafter(self.cdf[-1], 0.))
         rows = np.searchsorted(self.cdf, thresholds, side="right")
         which, index = np.unique(rows, return_inverse=True)
-        active = self.rows[which]
+        active = self.rows[which].astype(complex, copy=False)
         _mix_rows(active.reshape((-1,) + (2,)*self.low), self.deferred, self.n)
         start = np.where(rows, self.cdf[rows - 1], 0.)
         residual = np.minimum((thresholds - start) / (self.cdf[rows] - start),
@@ -796,7 +851,11 @@ class _CoherentRows:
         columns = _draw_columns(active[index], residual)
         words = (rows << self.low) | columns
         bits = (words[:, None] >> np.arange(self.n - 1, -1, -1)) & 1
-        return bits.astype(np.uint8), active[index, columns]
+        values = active[index, columns]
+        if self.rows.dtype == np.complex64:
+            # Correct roundoff using the full group's norm, before ranking.
+            values /= np.sqrt(self.cdf[-1])
+        return bits.astype(np.uint8), values
 
 
 class _PathPopulation:
@@ -1221,18 +1280,180 @@ def _paired_outputs(n, ops):
     return _PairedOutputs(pairs, states)
 
 
+# In a mirrored circuit the middle rotations can be much sparser in the
+# Pauli basis than the state is in the computational basis.
+_ECHO_TERMS = 16384
+_PAULIS = np.array([[[1, 0], [0, 1]], [[0, 1], [1, 0]],
+                    [[1, 0], [0, -1]], [[0, -1], [1, 0]]], complex)
+
+
+def _echo_parts(ops, n):
+    """Recognize basis preparation followed by V, local D and exactly V†."""
+    initial = start = 0
+    while start < len(ops) and ops[start][0] == "X":
+        initial ^= 1 << (n - 1 - ops[start][1][0])
+        start += 1
+    end = len(ops)
+    inverse = {"CX": "CX", "CZ": "CZ", "H": "H", "X": "X", "Y": "Y", "Z": "Z",
+               "T": "TDG", "TDG": "T", "S": "SDG", "SDG": "S"}
+    paired = False
+    while start + 1 < end:
+        a, left, p = ops[start]
+        b, right, q = ops[end-1]
+        if left != right:
+            break
+        if inverse.get(a) != b and not (a == b and a in ("RX", "RY", "RZ", "P")
+                                        and p[0] == -q[0]):
+            break
+        paired |= len(left) == 2
+        start += 1
+        end -= 1
+    if not paired or any(len(qs) != 1 for _, qs, _ in ops[start:end]):
+        return None
+    return initial, ops[start:end], ops[end:]
+
+
+def _sample_terms(terms, limit, rng):
+    """Keep large coefficients intact, stratify the rest by squared magnitude.
+
+    Choose a weight such that sum(min(1, mass / weight)) == limit. Each
+    sampled tail term keeps its phase. This preserves total squared mass,
+    but subsequent coherent sums involving the tail are approximate.
+    """
+    keys = list(terms)
+    mass = np.fromiter((abs(v)**2 for v in terms.values()), float, len(keys))
+    order = np.argsort(-mass)
+    mass = mass[order]
+    remainder = mass[::-1].cumsum()[::-1]
+    k = int(np.argmax(mass[:limit] * np.arange(limit, 0, -1) <= remainder[:limit]))
+    keep = {keys[j]: terms[keys[j]] for j in order[:k]}
+    if remainder[k] > 0:
+        count = limit - k
+        magnitude = np.sqrt(remainder[k] / count)
+        picks = _draw_indices(mass[k:].cumsum(), (np.arange(count) + rng.random()) / count)
+        for j in order[k + picks]:
+            w = keys[j]
+            keep[w] = terms[w] * (magnitude / abs(terms[w]))
+    return keep
+
+
+def _pauli_coefficients(matrix, x, z, bit=None):
+    # X^a Z^b, with X bits in the low half of the integer and Z bits above.
+    if bit is not None:
+        # Once a wire has no more gates, apply its operator directly to
+        # the input bit. Opposite signs then meet before the next sample.
+        return [(k, complex(v)) for k, v in ((0, matrix[bit, bit]), (x, matrix[1-bit, bit]))
+                if v != 0]
+    a, b, c, d = matrix.ravel()
+    return [(key, complex(v/2)) for key, v in
+            ((0, a+d), (x, b+c), (z, a-d), (x | z, c-b)) if v != 0]
+
+
+def _echo_outputs(n, parts, rng, limit):
+    """Compute (V† D V)|s> by conjugating D back through V."""
+    initial, center, undo = parts
+    local = {}
+    for name, (q,), params in center:
+        local[q] = _local_unitary(name, params, 2) @ local.get(q, _PAULIS[0])
+
+    terms = {0: 1.+0j}
+    projected = False
+    for q, matrix in local.items():
+        x = 1 << (n - 1 - q)
+        column = _pauli_coefficients(matrix, x, x << n)
+        terms = {w | b: a*v for w, a in terms.items() for b, v in column}
+        if len(terms) > limit:
+            if rng is None:
+                return None, False
+            terms = _sample_terms(terms, limit, rng)
+            projected = True
+
+    last = {q: i for i, (_, qs, _) in enumerate(undo) for q in qs}
+    for i, (name, qs, params) in enumerate(undo):
+        x = 1 << (n - 1 - qs[0])
+        z = x << n
+        if len(qs) == 2:
+            y = 1 << (n - 1 - qs[1])
+            t = y << n
+            if name == "CX":
+                terms = {w ^ (y if w & x else 0) ^ (z if w & t else 0): v
+                         for w, v in terms.items()}
+            elif name == "CZ":
+                terms = {w ^ (t if w & x else 0) ^ (z if w & y else 0): -v if w & x and w & y else v
+                         for w, v in terms.items()}
+            continue
+        u = _local_unitary(name, params, 2)
+        bit = int(bool(initial & x)) if last[qs[0]] == i else None
+        rotated = np.einsum("ij,ajk,lk->ail", u, _PAULIS[1:], u.conj())
+        columns = [[(0, 1.)]] + [_pauli_coefficients(p, x, z, bit) for p in rotated]
+        merged = {}
+        for w, a in terms.items():
+            code = bool(w & x) + 2*bool(w & z)
+            base = w & ~(x | z)
+            for b, v in columns[code]:
+                key = base | b
+                merged[key] = merged.get(key, 0) + a*v
+        terms = merged
+        if len(terms) > limit * 3 // 2:
+            if rng is None:
+                return None, False
+            terms = _sample_terms(terms, limit, rng)
+            projected = True
+
+    # Different Pauli strings can reach the same word. Sum amplitudes
+    # including the Z sign on the actual input before forming probabilities.
+    out = {}
+    mask = (1 << n) - 1
+    for w, v in terms.items():
+        key = (w & mask) ^ initial
+        sign = ((w >> n) & initial).bit_count() & 1
+        out[key] = out.get(key, 0) + (-v if sign else v)
+    return out, projected
+
+
+def _oracle_program(ops, n):
+    return _reduce_operations(_fold_phase_echo(ops, n))
+
+
+def _seeded_program(ops, n):
+    """Certify one uniform per group and shot before using the packed digits.
+
+    Bound the number of occupied words after each gate. If the oracle might
+    switch to a conditional or projected basis, let that sampler own the run.
+    """
+    prefix, tail = _final_rotations(_oracle_program(ops, n), n)
+    size = 1 << n
+    capacity = _WORKING_TERMS
+    pack_at = min(capacity + 1, max(512, size))
+    bound = 1
+    for name, qs, params in prefix:
+        columns = _matrix(name, params, len(qs))[0]
+        bound = min(size, bound * max(map(len, columns)))
+        if bound >= pack_at:
+            return None
+    if tail and size > capacity:
+        mixing = sum(len(_matrix(g, p, 1)[0][0]) > 1 for g, _, p in tail)
+        if bound << mixing > capacity:
+            return None
+    return prefix + tail
+
+
 class _OracleGroup:
     """A group sampler. Leading outputs are chosen only after the joint draw."""
 
-    def __init__(self, ops, row_bytes):
+    def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None):
         state = {0: (1, 0)}
         self.projected = False
         num = den = 1
         n = 1 + max((q for _, qs, _ in ops for q in qs), default=-1)
-        can_pack = (row_bytes >> n) >= np.dtype(complex).itemsize
-        pack_at = min(_WORKING_TERMS + 1, max(512, 1 << n)) if can_pack else None
+        # Prefer a lower-precision coherent sum over switching to path
+        # estimates when all coefficients still fit in the same byte budget.
+        precision = next((dt for dt in (np.complex128, np.complex64)
+                          if (dt is np.complex128 or allow_estimates)
+                          and (row_bytes >> n) >= np.dtype(dt).itemsize), None)
+        pack_at = min(_WORKING_TERMS + 1, max(512, 1 << n)) if precision else None
         self.basis = None
-        ops = _reduce_operations(_fold_phase_echo(ops, n))
+        ops = _oracle_program(ops, n)
         prefix, tail = _final_rotations(ops, n)
         for idx, (name, qs, params) in enumerate((*prefix, *tail)):
             if idx == len(prefix):
@@ -1262,12 +1483,34 @@ class _OracleGroup:
             state = {word: z for word, z in merged.items() if z != (0, 0)}
             # Once a group becomes dense, coalesce in rows when the
             # *entire* table fits. Do not allocate based on a wide register.
-            if can_pack and idx < len(prefix) and len(state) >= pack_at:
-                self.basis = _CoherentRows(n, state, num*a, den*b, prefix[idx+1:], tail)
+            if precision and idx < len(prefix) and len(state) >= pack_at:
+                self.projected = precision is np.complex64
+                self.basis = _CoherentRows(n, state, num*a, den*b, prefix[idx+1:], tail, precision)
                 return
             if len(state) > _WORKING_TERMS:
                 self.basis = _paired_outputs(n, ops)
                 if self.basis is not None:
+                    return
+                parts = _echo_parts(ops, n)
+                if parts is not None:
+                    # Keep resampling independent of the shot stream and top count.
+                    stream = np.random.SeedSequence(seed % (1 << 64), spawn_key=(0,))
+                    limit = _ECHO_TERMS
+                    if budget is not None:
+                        # Allow space for both the packed keys and their merge buffers.
+                        limit = min(limit, max(1, budget // (1024 + n)))
+                    rng = np.random.default_rng(stream) if allow_estimates else None
+                    out, sampled = _echo_outputs(n, parts, rng, limit)
+                    keys = sorted(w for w, v in (out or {}).items() if v)
+                    amps = np.array([out[w] for w in keys], complex)
+                    norm = np.linalg.norm(amps)
+                    if np.isfinite(norm) and norm > 0:
+                        self.projected = sampled
+                        self._distribution(keys, n, amps / norm)
+                        return
+                if not allow_estimates:
+                    from .wid_interference import full_readout
+                    self.basis = full_readout(n, ops, budget, progress)
                     return
                 self.projected = True
                 # Decimal QASM can round an inverse slightly. If the
@@ -1285,10 +1528,13 @@ class _OracleGroup:
             self.basis = _FinalBasis(n, tail, state, num, den)
             return
         keys = sorted(state)
+        amps = np.array([complex(state[w][0]*num/den, state[w][1]*num/den) for w in keys])
+        self._distribution(keys, n, amps)
+
+    def _distribution(self, keys, n, amps):
         self.words = _bits_for_words(keys, n)
-        self.amplitudes = np.array([complex(state[w][0]*num/den, state[w][1]*num/den)
-                                    for w in keys])
-        self.cdf = np.cumsum(np.abs(self.amplitudes)**2)
+        self.amplitudes = amps
+        self.cdf = np.cumsum(np.abs(amps)**2)
 
     def draw(self, rng, first):
         if self.basis is not None:
@@ -1297,16 +1543,24 @@ class _OracleGroup:
         return self.words[indices], self.amplitudes[indices]
 
 
-def leader_factors(circuit):
+def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progress=None,
+                   on_calculating=None):
     """Use the same CZ cancellation and wire groups for both readout modes."""
     groups = _groups(circuit, None, None, ranked=True)
+    if on_calculating is not None:
+        on_calculating()
     leaders = {}
-    row_bytes = _ROW_BYTES
+    # Leave room for the mixing buffers, row CDFs and readout.
+    if budget is None:
+        budget = 3 * _ROW_BYTES
+    row_bytes = min(_ROW_BYTES, budget // 3)
     factors = []
     for wires, ops in groups:
         key = tuple(ops)
         if key not in leaders:
-            group = leaders[key] = _OracleGroup(ops, row_bytes)
+            group = leaders[key] = _OracleGroup(
+                ops, row_bytes, seed=seed, budget=budget,
+                allow_estimates=allow_estimates, progress=progress)
             if isinstance(group.basis, _CoherentRows):
                 row_bytes -= group.basis.rows.nbytes
         factors.append((wires, leaders[key]))

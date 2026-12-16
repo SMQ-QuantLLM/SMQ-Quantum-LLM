@@ -257,6 +257,7 @@ class _StudioJobs:
 
     _wid_value = None
     _wid_width = 0
+    _wid_early = None
     _projected_titles = {"exact_amp": "Estimated amplitude", "exact_mag": "Est. |ψ|",
                          "exact_phase": "Estimated phase", "exact_prob": "Est. P"}
 
@@ -272,7 +273,7 @@ class _StudioJobs:
             summary = Message("Wid · Virtual tick 2^{:,} − 1 · {}", oracle.clock_bits, preview)
         self.q.put(("wid_position", (value, width, summary, note)))
 
-    def _read_wid(self, text, shots, seed, top, *, top_only=False):
+    def _read_wid(self, text, shots, seed, top, *, top_only=False, allow_estimates=False, stop=None):
         """Jump a submitted request or reopen the stored readout."""
         from .wid_register import encode_run
 
@@ -281,14 +282,69 @@ class _StudioJobs:
             source = int(text.strip(), 16)
         else:
             source = encode_run(text, shots, seed, top, top_only=top_only or shots == 0)
-        value, result = LLMQuantumSimulator.wid_step(source, on_raw=self._raw_wid)
+        last = 0.
+        def progress(kind, index, size, step, steps):
+            nonlocal last
+            if stop is None:
+                return
+            if stop.is_set():
+                raise InterruptedError
+            now = time.perf_counter()
+            if now - last < .2:
+                return
+            last = now
+            if kind == "blocks":
+                note = Message("Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time",
+                               index + 1, size)
+            elif kind == "gates":
+                note = Message("Wid Step · Full interference · Gate {:,} of {:,}", index + 1, size)
+            else:
+                note = Message("Wid Step · Full interference · Stage {:,} of {:,}", step + 1, steps)
+            self.q.put(("exact_progress", note))
+
+        published = None
+
+        def publish(position, early):
+            nonlocal published
+            if stop is not None and stop.is_set():
+                raise InterruptedError
+            if early is not None:
+                raw = hex(position)
+                if early.top_only:
+                    caption = Message("Copy coupled amplitudes · {:,} states", len(early.amplitudes))
+                    note = "Wid Step · Coupled amplitudes · Top states only"
+                else:
+                    caption = Message("Copy coupled archive · {:,} shots", len(early.shots))
+                    note = "Wid Step · Coupled amplitudes and ordered shots"
+            else:
+                width = (source.bit_length() + 7) // 8
+                raw = f"0x{position:0{2*width}x}"
+                preview = raw if len(raw) <= 20 else raw[:10] + "…" + raw[-8:]
+                caption = Message("Copy jump · {} · No record", preview)
+            self.q.put(("wid_jump", (raw, caption)))
+            if early is not None:
+                self.q.put(("result", self._wid_result(position, early, started, note)))
+                published = position
+
+        value, result = LLMQuantumSimulator.wid_step(
+            source, on_raw=self._raw_wid, on_jump=publish,
+            allow_estimates=allow_estimates, progress=progress)
+        if value == published:
+            return
+        if stop is not None and stop.is_set():
+            raise InterruptedError
         if result is None:
             return
-        note = ("Wid Step · Ranked samples · Top states only" if result.top_only
-                else "Wid Step · Samples ranked by probability")
         if result.projected:
             note = "Wid Step · Approximate · Samples ranked by estimated probability"
-        self.q.put(("result", dict(
+        else:
+            note = ("Wid Step · Top states only" if result.top_only
+                    else "Wid Step · Samples ranked by probability")
+        self.q.put(("result", self._wid_result(value, result, started, note)))
+
+    @staticmethod
+    def _wid_result(value, result, started, note):
+        return dict(
             n=len(next(iter(result.amplitudes))), gates=0, shots=len(result.shots), top=result.top,
             counts=result.counts, exact_amp_map=result.amplitudes, wid_register=value,
             triple_moments="wid", neural_amplitudes=False,
@@ -297,7 +353,7 @@ class _StudioJobs:
             obs=None, llm_amp_map=None, llm_probs=None, exact_amps=None, exact_probs=None,
             tvd=None, fidelity=None, amp_fidelity=None, compare_note=None, warn=None,
             elapsed_ms=(time.perf_counter() - started) * 1000.0,
-        )))
+        )
 
     def _new_model(self, device):
         if device == "cuda" and not torch.cuda.is_available():
@@ -427,14 +483,19 @@ class _StudioJobs:
         threading.Thread(target=work, daemon=True).start()
 
     def _start_execution(self, qasm, sim, ck, shots, temp, seed, top, compare,
-                         triple_moments=None, *, neural_amplitudes=False, one_shot=False, wid_top_only=False):
+                         triple_moments=None, *, neural_amplitudes=False, one_shot=False,
+                         wid_top_only=False, wid_estimates=False):
         stop = self._stop_amplitudes = threading.Event()
 
         def work() -> None:
             sampling = False
             try:
                 if triple_moments == "wid":
-                    self._read_wid(qasm, shots, seed, top, top_only=wid_top_only)
+                    try:
+                        self._read_wid(qasm, shots, seed, top, top_only=wid_top_only,
+                                       allow_estimates=wid_estimates, stop=stop)
+                    except InterruptedError:
+                        self.q.put(("exact_stopped", None))
                     return
                 t0 = time.perf_counter()
                 self.q.put(("status", "Parsing OpenQASM 2.0 ..."))
@@ -1258,6 +1319,13 @@ class SMQLLMGuiApp(_StudioJobs):
         self.wid_top = ttk.Checkbutton(self.wid_options, text="Top states only",
                                        variable=self.var_wid_top, command=self._sampling_changed)
         self.wid_top.grid(row=0, column=1, padx=8)
+        self.var_wid_estimates = tk.BooleanVar(value=False)
+        self.wid_estimates = ttk.Checkbutton(self.wid_options, text="Allow estimates",
+                                             variable=self.var_wid_estimates)
+        self.wid_estimates.grid(row=0, column=2, padx=8)
+        self.wid_early = ttk.Button(self.wid_options, command=self._copy_wid_jump)
+        self.wid_early.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.wid_early.grid_remove()
         self.wid_options.grid_remove()
         self.compare = ttk.Checkbutton(options, text="Compare with exact simulator", variable=self.var_compare)
         self.compare.pack(side="left")
@@ -1515,6 +1583,11 @@ class SMQLLMGuiApp(_StudioJobs):
         except Exception as e:
             messagebox.showerror(self.ui("QASM Validation Error"), str(e))
 
+    def _copy_wid_jump(self):
+        if self._wid_early is not None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self._wid_early)
+
     def _copy_wid(self):
         if self._wid_value is not None:
             self.root.clipboard_clear()
@@ -1531,6 +1604,7 @@ class SMQLLMGuiApp(_StudioJobs):
             self.wid_options.grid()
             self.wid_copy.configure(state="disabled" if self.busy or self._wid_value is None else "normal")
             self.wid_top.configure(state="disabled" if self.busy else "normal")
+            self.wid_estimates.configure(state="disabled" if self.busy else "normal")
         else:
             self.wid_options.grid_remove()
         for entry in self.shot_fields:
@@ -1618,6 +1692,9 @@ class SMQLLMGuiApp(_StudioJobs):
             return
         order = tuple(SAMPLING_MODES.values())[self.sampling.current()]
         wid = order == "wid"
+        if wid:
+            self._wid_early = None
+            self.wid_early.grid_remove()
         qasm = self.text.get("1.0", "end-1c" if wid else "end")
         if order == "wid" and qasm.lstrip().startswith(("0x", "0X")):
             self.ui.bind(self.var_eta.set, "")
@@ -1655,7 +1732,8 @@ class SMQLLMGuiApp(_StudioJobs):
 
         self._start_execution(qasm, sim, ck, shots, temp, seed, top, compare, triple_moments=order,
                               neural_amplitudes=not wid and self.var_neural_amps.get(),
-                              one_shot=not wid and self.var_one_shot.get(), wid_top_only=top_only)
+                              one_shot=not wid and self.var_one_shot.get(), wid_top_only=top_only,
+                              wid_estimates=wid and self.var_wid_estimates.get())
 
     # ------------------------------------------------------------------ Polling & Display
     def _poll(self) -> None:
@@ -1749,6 +1827,10 @@ class SMQLLMGuiApp(_StudioJobs):
                 elif kind == "sign_progress":
                     if not self._stop_amplitudes.is_set():
                         self.ui.bind(self.var_eta.set, payload)
+                elif kind == "wid_jump":
+                    self._wid_early, caption = payload
+                    self.ui.bind(lambda text: self.wid_early.configure(text=text), caption)
+                    self.wid_early.grid()
                 elif kind == "wid_position":
                     self._wid_value, self._wid_width, summary, note = payload
                     self.last = None

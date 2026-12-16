@@ -573,10 +573,17 @@ class LLMQuantumSimulator:
         )
 
     @staticmethod
-    def wid_step(register: int, *, on_raw=None, progress=None):
-        """Jump once and read stored fields. An empty endpoint returns (integer, None)."""
+    def wid_step(register: int, *, on_raw=None, on_jump=None, progress=None, allow_estimates=False):
+        """Publish on_jump(position, result_or_none) from the clock thread during a new run.
+
+        With allow_estimates, compatible circuits publish the complete replayable
+        integer at the jump, including seeded, ordered shots for archive requests.
+        For other runs the callback receives the clock address and None.
+        The return value is the completed record. Replay never invokes the clock.
+        """
         from .wid_register import read_position
-        return read_position(register, on_raw=on_raw, progress=progress)
+        return read_position(register, on_raw=on_raw, on_jump=on_jump, progress=progress,
+                             allow_estimates=allow_estimates)
 
     @staticmethod
     def execute_wid(register: int, *, workspace_mib=None, progress_cb=None, sample_progress_cb=None,

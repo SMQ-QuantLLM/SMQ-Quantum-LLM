@@ -1,6 +1,7 @@
 """Wid clock positions and self-contained terminal circuit records."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -68,7 +69,7 @@ def _unpack(register, tag):
 
 def encode_run(qasm: str, shots: int = 1024, seed: int = 42, top: int = 16, *,
                top_only: bool = False) -> int:
-    """Top-only runs use the shots as a search budget and omit their raw rows."""
+    """Compact runs omit shot rows. Only sampled rankings use the draw budget."""
     shots, seed, top = map(index, (shots, seed, top))
     if not isinstance(qasm, str) or not qasm.strip() or (not top_only and shots < 1) or top < 1:
         raise ValueError("Expected OpenQASM text and positive shots and top")
@@ -143,13 +144,14 @@ class WidOracle:
         from .wid_jump import WID_LEADERS
 
         source = self.at_tick(0).register
-        qasm, shots, _, top, draws = _request(source)
+        qasm, shots, _, top, _ = _request(source)
         declarations = re.findall(
             r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", _strip_qasm_comments(qasm))
         n = sum(map(int, declarations))
         if not n or any(int(size) == 0 for size in declarations):
             raise ValueError("Expected positive qreg widths")
-        slots = min(top, draws, WID_LEADERS)
+        # Coupled leaders can include a word even if a short run never draws it.
+        slots = min(top, WID_LEADERS)
         if n < slots.bit_length():
             slots = 1 << n
         return n, shots, slots
@@ -196,34 +198,90 @@ class WidOracle:
         """Forward reference, invoked only when explicitly requested."""
         return execute_run(self.at_tick(0).register, rank_shots=True)
 
-    def invoke(self, *, progress=None):
-        """Draw the circuit, rank distinct outputs and hand off one integer."""
+    def invoke(self, *, progress=None, allow_estimates=False, start_clock=None):
+        """Hand off the coupled result, or run the sampler when its draw stream is required."""
         from .wid_jump import leader_factors
 
         if self.tick:
             raise ValueError("Invoke the Wid oracle at tick zero")
         source = self.register
-        circuit, n, shots, seed, top, _, draws = _program(source, None)
+        circuit, n, shots, seed, top, budget, draws = _program(source, None)
         gates = _take_suffix(circuit)
-        factors = leader_factors(circuit)
+        clock = None
+
+        def launch():
+            nonlocal clock
+            clock = start_clock(circuit, gates, n, top, budget, shots, seed)
+
+        if start_clock and allow_estimates:
+            launch()
+            _, record = clock.result()
+            if record is not None:
+                # The clock already published the complete requested format.
+                # Do not regenerate its ordered shots through the slow sampler.
+                yield record
+                return
+        factors = leader_factors(circuit, budget=budget, seed=seed,
+                                 allow_estimates=allow_estimates, progress=progress,
+                                 on_calculating=launch if start_clock and clock is None else None)
         del circuit
+        address = source if clock is None else lambda: clock.result()[0]
         value = _sample_ranked(factors, gates, n, shots, seed, top, draws,
-                               self.input_bits // 8, source)
+                               self.input_bits // 8, address)
         del factors, gates
+        if clock is not None:
+            # The archive already contains the jumped address. A compact
+            # export omits the clock entirely and has no request trailer.
+            yield value
+            return
         # A shot archive already has a source field. Only the ranked form
         # needs a temporary clock field, removed on export.
         yield value if shots else (value << self.input_bits) | source
 
     @contextmanager
-    def terminal(self, *, progress=None):
-        """Keep the oracle suspended after its bounded update through readout."""
+    def terminal(self, *, progress=None, allow_estimates=False, on_jump=None):
+        """Publish the jump during evaluation, then receive the sealed result."""
         origin = self.at_tick(0) if self.tick else self
-        with closing(origin.invoke(progress=progress)) as invocation:
-            operand = next(invocation)
-            position, address = wid_jump(operand, width=origin.input_bits, coupled=True,
-                                         with_address=True)
-            yield replace(origin, register=position, tick=-1, _bits=origin.input_bits,
-                          _coordinate=address if _tag(position) in _RANKINGS else None)
+        width = origin.input_bits
+        clock = None
+
+        def publish(circuit, gates, n, top, budget, shots, seed):
+            if allow_estimates:
+                from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, coupled_factors
+
+                try:
+                    # Reserve room for the modulus, inverse, scratch and archive.
+                    coupled = coupled_factors(circuit, budget // 8, origin.register,
+                                              width, seeded=bool(shots))
+                except WidWorkspaceExceeded:
+                    coupled = None
+                if coupled is not None:
+                    address, factors = coupled
+                    if shots:
+                        record = _coupled_archive(factors, gates, n, shots, seed, top,
+                                                  width // 8, address)
+                    else:
+                        record = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
+                                          width // 8, address)
+                    if on_jump is not None:
+                        on_jump(record, read_run(record))
+                    return address, record
+            position = wid_jump(origin.register, width=width)
+            if on_jump is not None:
+                on_jump(*_inspect_position(position, origin, None))
+            return position, None
+
+        def launch(*args):
+            nonlocal clock
+            clock = worker.submit(publish, *args)
+            return clock
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wid-clock") as worker:
+            with closing(origin.invoke(progress=progress, allow_estimates=allow_estimates,
+                                       start_clock=launch)) as invocation:
+                position = next(invocation)
+                yield replace(origin, register=position, tick=-1, _bits=width,
+                              _coordinate=clock.result()[0] if _tag(position) in _RANKINGS else None)
 
     def at_tick(self, tick: int, *, progress=None):
         """Seek directly in virtual time. No intervening ticks are dispatched."""
@@ -288,15 +346,28 @@ class WidOracle:
         return data[start:stop], data[stop:-size]
 
 
-def read_position(register: int, *, on_raw=None, progress=None) -> tuple[int, WidResult | None]:
-    """Submit, receive the oracle update, step back once and inspect its record."""
+def read_position(register: int, *, on_raw=None, on_jump=None, progress=None, allow_estimates=False) -> tuple[int, WidResult | None]:
+    """Publish the early position via on_jump and return the completed oracle record."""
     register = index(register)
     tag = _tag(register)
     if tag in _RECORDS:
         return register, read_run(register)
     if tag == _START:
         submitted = WidOracle.submit(register)
-        with submitted.terminal(progress=progress) as oracle:
+        published = None
+
+        def publish(value, result):
+            nonlocal published
+            if result is not None:
+                # Share the immutable shot tuple while isolating callback edits.
+                published = value, replace(result, counts=result.counts.copy(),
+                                           amplitudes=result.amplitudes.copy())
+            on_jump(value, result)
+
+        with submitted.terminal(progress=progress, allow_estimates=allow_estimates,
+                                on_jump=publish if on_jump is not None else None) as oracle:
+            if published is not None and published[0] == oracle.register:
+                return published
             return _inspect_position(oracle.register, oracle, on_raw)
     # Reopening a copied request endpoint must not move it a second time.
     width = (register.bit_length() + 7) & ~7
@@ -498,9 +569,47 @@ def _rank_outputs(candidates, n, limit):
     return words, np.array([amp for _, _, amp in best], dtype=">c16")
 
 
+def _coupled_archive(factors, gates, n, shots, seed, top, size, address):
+    """Reconstruct ordered shots from all local digits and the submitted seed."""
+    from .wid_jump import _bits_for_words, _draw_indices
+
+    # Equal programs share digits, but every group has its own RNG column.
+    tables = {}
+    for wires, digits in factors:
+        if wires and digits not in tables:
+            keys, values = zip(*digits.items())
+            amps = np.asarray(values, dtype=complex)
+            tables[digits] = (_bits_for_words(keys, len(wires)), amps, np.cumsum(np.abs(amps)**2))
+
+    rng = np.random.default_rng(seed % (1 << 64))
+    archive = bytearray()
+    candidates = {}
+    stride = (n + 7) // 8
+    batch = min(65536, max(1, (1 << 22) // max(n, 1)))
+    for start in range(0, shots, batch):
+        rows = min(batch, shots - start)
+        uniforms = rng.random((rows, len(factors)))
+        bits = np.zeros((rows, n), np.uint8)
+        amps = np.ones(rows, complex)
+        for j, (wires, digits) in enumerate(factors):
+            if wires:
+                words, coefficients, cdf = tables[digits]
+                chosen = _draw_indices(cdf, uniforms[:, j])
+                bits[:, wires] = words[chosen]
+                amps *= coefficients[chosen]
+        if gates:
+            amps *= _apply_suffix(bits, gates, with_phase=True)
+        packed = np.packbits(bits, axis=1)
+        archive.extend(memoryview(packed).cast("B"))
+        # Keep every shot in order. Only distinct final words need ranking.
+        _, first = np.unique(packed if stride == 1 else packed.view(f"V{stride}"), return_index=True)
+        for i in first:
+            candidates.setdefault(int.from_bytes(packed[i], "big"), complex(amps[i]))
+    return _finish_ranked(candidates, archive, n, top, size, address, projected=False)
+
+
 def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *, reference=False):
     """Draw from the joint output distribution, then rank complete bitstrings."""
-    from .wid_jump import WID_LEADERS
 
     rng = np.random.default_rng(seed % (1 << 64))
     projected = not reference and any(group.projected for _, group in factors)
@@ -530,8 +639,18 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
             archive.extend(packed.tobytes())
         for row, amp in zip(packed, amps):
             candidates.setdefault(int.from_bytes(row, "big"), complex(amp))
+    return _finish_ranked(candidates, archive, n, top, size, address, projected=projected)
+
+
+def _finish_ranked(candidates, archive, n, top, size, address, *, projected):
+    from .wid_jump import WID_LEADERS
+
     words, amps = _rank_outputs(candidates, n, min(top, WID_LEADERS))
-    if not shots:
+    # Only final serialization needs the clock. Even a very short run
+    # must publish its early position before handing off the answers.
+    if callable(address):
+        address = address()
+    if not archive:
         return _ranked_record(n, words, amps, projected=projected)
     payload = _ARCHIVE_LAYOUT.pack(size, n, len(amps)) + words + amps.tobytes()
     return _pack(_PROJECTED_RANKED_SHOTS if projected else _RANKED_SHOTS,
@@ -684,9 +803,19 @@ def read_run(register: int) -> WidResult:
         if (not isinstance(qasm, str) or any(type(x) is not int for x in (shots, seed, top))
                 or len(packed) != shots * stride or count > top):
             raise ValueError("Invalid Wid shot archive parameters")
-        words = tuple(format(int.from_bytes(packed[i:i+stride], "big") >> (8*stride - n),
-                             f"0{n}b") for i in range(0, len(packed), stride))
-        counts = dict(sorted(Counter(words).items(), key=lambda item: (-item[1], item[0])))
+        padding = 8 * stride - n
+        if stride == 1:
+            # Decode each possible byte once, even for millions of shots.
+            codes = np.frombuffer(packed, np.uint8) >> padding
+            labels = np.array([format(i, f"0{n}b") for i in range(1 << n)], dtype=object)
+            words = tuple(labels[codes])
+            hist = np.bincount(codes)
+            counts = {labels[i]: int(hist[i]) for i in hist.nonzero()[0]}
+        else:
+            words = tuple(format(int.from_bytes(packed[i:i+stride], "big") >> padding,
+                                 f"0{n}b") for i in range(0, len(packed), stride))
+            counts = Counter(words)
+        counts = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
         amps = _decode_ranking(n, count, ranked, values)
         return WidResult(qasm, seed, top, words, counts, amps, tag == _PROJECTED_RANKED_SHOTS)
     if tag not in (_END, _PROJECTED_END):
