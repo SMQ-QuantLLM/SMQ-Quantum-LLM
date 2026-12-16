@@ -904,14 +904,15 @@ class _PackedRows:
 
     @classmethod
     def plan(cls, n, available):
-        if n < 7 or (available >> n) == 0:
+        if n < 7 or (available >> (n - 4)) < 15:
             return None
-        width = min(11, n)
-        # Complex work tile, mixing and codec scratch, block indices and CDF.
-        scratch = (24 << width) + (16 << (n - width))
+        # Prefer precision, then fuse as many gates as the workspace allows.
         for block in (64, 33, 15):
-            if (block << (n - 4)) + scratch <= available:
-                return width, block
+            for width in range(min(n, 16), 6, -1):
+                # Complex work tile, mixing and codec scratch, block indices and CDF.
+                scratch = (24 << width) + (16 << (n - width))
+                if (block << (n - 4)) + scratch <= available:
+                    return width, block
         return None
 
     def __init__(self, n, ops, plan, progress=None):
@@ -931,13 +932,15 @@ class _PackedRows:
                 tile = self._load(idx)
                 _mix_rows(tile.reshape((1,) + (2,) * self.width), local, self.width)
                 self._store(idx, tile)
+                del tile
             done += len(local)
         # One mass per tile. Decode only the selected tiles when sampling.
         self.cdf = np.empty(1 << (n - self.width), dtype=np.float64)
         for i in range(len(self.cdf)):
             values = self._tile(i).view(np.float32).ravel()
-            self.cdf[i] = np.dot(values, values)
-        self.cdf = self.cdf.cumsum(out=self.cdf)
+            self.cdf[i] = np.einsum("i,i->", values, values, dtype=np.float64)
+            del values
+        np.cumsum(self.cdf, out=self.cdf)
         if not np.isfinite(self.cdf[-1]) or self.cdf[-1] <= 0:
             raise FloatingPointError("Invalid norm in packed Wid rows")
         self.nbytes = self.data.nbytes + self.cdf.nbytes
@@ -950,7 +953,10 @@ class _PackedRows:
             return
         # Store the local peak on a log scale with eight steps per octave.
         peak = np.abs(x).max(axis=1)
-        level = np.rint(np.log2(np.maximum(peak, 2.**-30)) * 8 + 240).clip(0, 255).astype(np.uint8)
+        # At int8 precision rounding the scale down can clip the largest
+        # component by several quantization steps. Round up in that format.
+        quantize = np.ceil if block == 33 else np.rint
+        level = quantize(np.log2(np.maximum(peak, 2.**-30)) * 8 + 240).clip(0, 255).astype(np.uint8)
         limit = 127 if block == 33 else 5
         x /= (self._peaks[level] / limit)[:, None]
         np.rint(x, out=x)
@@ -1018,7 +1024,7 @@ def _cone_marginals(ops, paths, transfer, budget):
     n = paths.shape[1]
     # Use at most one MiB of coefficients per cone. Reserve room for mixing.
     limit = min(16, (budget // (8 * 16)).bit_length() - 1)
-    if n <= 8 or limit < 1:
+    if not ops or n <= 8 or limit < 1:
         return []
     cones = [1 << i for i in range(n)]
     neighbours = [set() for _ in range(n)]

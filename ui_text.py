@@ -11,7 +11,7 @@ SAMPLING_TIP = (
     "without sampling. For compatible circuits, Wid reconstructs the entire ordered shot archive "
     "from the coupled amplitudes and seed. If the inverse is "
     "too large, Wid can use reduced precision, echo resampling or a finite path sample. "
-    "The finite path sampler draws from the estimated upper half of outcomes by probability. "
+    "The compressed table and finite path samplers draw from the estimated upper half of outcomes by probability. "
     "Its shot frequencies are conditional. Displayed amplitudes keep their original scale. "
     "Paste a completed 0x register to display its stored results. "
     "Wide sums stream and can take exponential time. "
@@ -77,6 +77,8 @@ ZH_CN = {
     "Wid Step · Top states only": "Wid 步进 · 仅显示概率最高的态",
     "Wid Step · Full interference · Gate {:,} of {:,}":
         "Wid 步进 · 完整干涉求和 · 第 {:,} 个门，共 {:,} 个门",
+    "Wid Step · Approximate · Tiled interference · Gate {:,} of {:,}":
+        "Wid 步进 · 近似 · 分块干涉求和 · 第 {:,} 个门，共 {:,} 个门",
     "Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time":
         "Wid 步进 · 完整干涉求和 · 第 {:,} 块，共 2^{} 块 · 耗时可能呈指数增长",
     "Wid Step · Full interference · Stage {:,} of {:,}":
@@ -123,7 +125,7 @@ ZH_CN = {
         "Wid 步进默认对所有干涉路径求和，耗时可能呈指数增长。启用“允许估算”后会先尝试耦合求逆。"
         "仅显示概率最高的态时可直接返回振幅。对于兼容的电路，Wid 可根据耦合振幅和随机种子重建全部有序采样记录。"
         "若求逆超出可用空间，可使用较低精度、回波重采样或有限路径采样。"
-        "有限路径采样仅从估算概率排名前 50% 的结果中抽取样本。采样频率为条件频率，显示的振幅保留原始尺度。"
+        "压缩表采样和有限路径采样仅从估算概率排名前 50% 的结果中抽取样本。采样频率为条件频率，显示的振幅保留原始尺度。"
         "粘贴已完成的 0x 寄存器即可显示已存储的结果。"
         "大规模求和采用流式处理，耗时可能呈指数增长。"
         "Triple 从用于采样的状态读取振幅。若求和规模过大，仍会保留采样结果。"
