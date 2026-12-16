@@ -67,8 +67,8 @@ def _cross(left, right, a, b):
     # CZ = ((1-i) S x S + (1+i) S* x S*) / 2, with S = diag(1,i).
     # Place the smaller block on the QR side, even for reversed operands.
     if len(left) > len(right):
-        r, l = _cross(right, left, b, a)
-        return l, r
+        right, left = _cross(right, left, b, a)
+        return left, right
     phase = np.where(np.arange(len(left)) & a, 1j, 1.)[:, None]
     x = np.concatenate((phase * left, phase.conj() * left), axis=1)
     q, triangular = np.linalg.qr(x, mode="reduced")
@@ -104,11 +104,15 @@ def _evolve(n, cut, ops):
     return blocks
 
 
-def _log_pair(pair, device):
-    total = pair.sum(axis=1, keepdims=True)
-    prob = np.divide(pair, total, out=np.full_like(pair, .5), where=total > 0)
-    with np.errstate(divide="ignore"):
-        return torch.from_numpy(np.log(prob)).to(device=device, dtype=torch.float32)
+def _levels(mass):
+    """Sum siblings once, then expose the two next-bit masses in prefix order."""
+    levels = []
+    while mass.shape[-1] > 1:
+        pair = mass.reshape(*mass.shape[:-1], -1, 2)
+        levels.append(pair)
+        mass = pair.sum(axis=-1)
+    levels.reverse()
+    return levels
 
 
 class HouseholderReadout:
@@ -124,18 +128,16 @@ class HouseholderReadout:
         mass = np.einsum("ij,ij->i", left @ gram, left.conj()).real.clip(min=0.)
         if not np.isfinite(mass).all() or mass.sum() <= 0:
             raise FloatingPointError("Invalid Householder readout mass")
-        self.levels = []
-        for _ in range(self.cut):
-            pair = mass.reshape(-1, 2)
-            self.levels.append(pair)
-            mass = pair.sum(axis=1)
-        self.levels.reverse()
+        self.levels = _levels(mass)
         self.nbytes = left.nbytes + right.nbytes + sum(x.nbytes for x in self.levels)
         self.readout_batch = (available - self.nbytes) // (128 * (self.n + len(right)))
 
     def _conditional(self, pair, bits, wire):
         if wire not in self.constraints:
-            return _log_pair(pair, bits.device)
+            total = pair.sum(axis=1, keepdims=True)
+            prob = np.divide(pair, total, out=np.full_like(pair, .5), where=total > 0)
+            with np.errstate(divide="ignore"):
+                return torch.from_numpy(np.log(prob)).to(device=bits.device, dtype=torch.float32)
         # Enforce the proven affine relation even on an impossible prefix.
         mask = self.constraints[wire]
         fixed = bits.new_full((len(bits),), mask >> self.n, dtype=torch.long)
@@ -155,9 +157,8 @@ class HouseholderReadout:
         labels, inverse = np.unique(prefix, return_inverse=True)
         mass = np.abs(self.left[labels] @ self.right.T)**2
         prefix.fill(0)
-        for i in range(self.cut, bits.shape[1]):
-            pair = mass.reshape(len(labels), 1 << (i - self.cut), 2, -1).sum(axis=-1)
-            yield self._conditional(pair[inverse, prefix], bits, i)
+        for i, table in enumerate(_levels(mass)[:bits.shape[1] - self.cut], self.cut):
+            yield self._conditional(table[inverse, prefix], bits, i)
             prefix = 2 * prefix + bits[:, i].detach().cpu().numpy()
 
 
