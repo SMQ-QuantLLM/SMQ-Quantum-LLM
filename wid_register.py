@@ -140,17 +140,16 @@ class WidOracle:
 
     @cached_property
     def _dimensions(self):
+        from .wid_jump import WID_LEADERS
+
         source = self.at_tick(0).register
         qasm, shots, _, top, draws = _request(source)
-        if (not isinstance(qasm, str) or type(shots) is not int or type(top) is not int
-                or shots < 0 or top < 1):
-            raise ValueError("Invalid Wid request")
         declarations = re.findall(
             r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", _strip_qasm_comments(qasm))
         n = sum(map(int, declarations))
         if not n or any(int(size) == 0 for size in declarations):
             raise ValueError("Expected positive qreg widths")
-        slots = min(top, draws)
+        slots = min(top, draws, WID_LEADERS)
         if n < slots.bit_length():
             slots = 1 << n
         return n, shots, slots
@@ -321,6 +320,13 @@ _PHASES = {"z": 4, "cz": 4, "s": 2, "sdg": -2, "t": 1, "tdg": -1}
 _PERMUTATIONS = {"x", "cx", "ccx", "swap", "cswap"}
 
 
+def _is_identity(op):
+    # Only literal zero rotations are safe to remove. A 2π spin rotation
+    # may have a nontrivial global phase.
+    return (op.name in ("id", "i") or
+            (op.name in ("u", "u3", "u1", "rx", "ry", "rz", "p") and not any(op.params)))
+
+
 def _take_suffix(circuit):
     """Keep native, reversible output gates out of the interference sum."""
     instructions = circuit.instructions
@@ -330,7 +336,7 @@ def _take_suffix(circuit):
     for op in reversed(ops):
         if op.name in instructions._registry:
             break  # A user macro can shadow a built-in gate name.
-        if op.name not in _PERMUTATIONS and op.name not in _PHASES:
+        if op.name not in _PERMUTATIONS and op.name not in _PHASES and not _is_identity(op):
             break
         if len(set(op.qubits)) != len(op.qubits):
             raise ValueError(f"Repeated wire in {op.name}")
@@ -344,7 +350,7 @@ def _take_suffix(circuit):
     circuit.primitive_count -= cost
     circuit.instructions = _LazyInstructions(ops[:cut], instructions._registry,
                                               circuit.primitive_count)
-    return ops[cut:]
+    return tuple(op for op in ops[cut:] if not _is_identity(op))
 
 
 def _apply_suffix(bits, gates, *, backward=False):

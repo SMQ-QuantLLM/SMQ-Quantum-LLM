@@ -1074,6 +1074,8 @@ class _OracleGroup:
         self.projected = False
         num = den = 1
         n = 1 + max((q for _, qs, _ in ops for q in qs), default=-1)
+        can_pack = (row_bytes >> n) >= np.dtype(complex).itemsize
+        pack_at = min(_WORKING_TERMS + 1, max(512, 1 << n)) if can_pack else None
         self.basis = None
         ops = _reduce_operations(_fold_phase_echo(ops, n))
         prefix, tail = _final_rotations(ops, n)
@@ -1105,9 +1107,7 @@ class _OracleGroup:
             state = {word: z for word, z in merged.items() if z != (0, 0)}
             # Once a group becomes dense, coalesce in rows when the
             # *entire* table fits. Do not allocate based on a wide register.
-            if (idx < len(prefix) and (row_bytes // 16) >> n and
-                    (len(state) > _WORKING_TERMS or
-                     (len(state) >= 512 and len(state).bit_length() > n))):
+            if can_pack and idx < len(prefix) and len(state) >= pack_at:
                 self.basis = _CoherentRows(n, state, num*a, den*b, prefix[idx+1:], tail)
                 return
             if len(state) > _WORKING_TERMS:
