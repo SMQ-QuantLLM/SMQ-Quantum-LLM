@@ -124,12 +124,12 @@ def probe(qasm, shots=4096, seed=42, top=16, *, compare=False, top_only=False):
     finally:
         sys.setprofile(previous)
         threading.setprofile(workers)
-    # The scheduler can interleave the clock and oracle on either side
-    # of sampling. Publication must precede the completed handoff.
-    ordered = ["submit", "invoke", "_program", "leader_factors", "wid_jump",
-               "_inspect_position", "publish", "handoff", "_inspect_position"]
-    if ([name for name in trace if name not in ("_sample_ranked", "_rank_outputs")] !=
-            ordered
+    # Check both threads in order without requiring the clock to wait for parsing.
+    oracle = ["_program", "leader_factors", "_sample_ranked", "_rank_outputs"]
+    clock = ["submit", "invoke", "wid_jump", "_inspect_position", "publish",
+             "handoff", "_inspect_position"]
+    if ([name for name in trace if name not in oracle] != clock
+            or [name for name in trace if name in oracle] != oracle
             or calls["_sample_ranked"] != 1 or calls["_rank_outputs"] != 1
             or trace.index("_rank_outputs") > trace.index("handoff")
             or not distinct or handoff != position):

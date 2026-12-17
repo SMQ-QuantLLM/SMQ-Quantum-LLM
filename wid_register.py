@@ -4,7 +4,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cached_property, partial
+from hashlib import sha256
 from itertools import islice
 import json
 import os
@@ -18,7 +19,7 @@ from zlib import crc32
 import numpy as np
 
 from .evaluation import _counts_from_bits
-from .qasm import (_LazyInstructions, _is_qasm3, _primitive_leaf_cost, _strip_qasm_comments,
+from .qasm import (QASMExpansionError, _LazyInstructions, _is_qasm3, _primitive_leaf_cost, _strip_qasm_comments,
                    circuit_from_qasm)
 from .wid_field import advance
 from .wid_precision import (PROMOTE, SCALE_BITS, WIDE_BYTES, Product, amplitudes,
@@ -35,9 +36,10 @@ _RANKED_SHOTS = b"WID\x07"
 _PROJECTED_RANKED_SHOTS = b"WID\x08"
 _HALF_RANKED = b"WID\x09"
 _HALF_RANKED_SHOTS = b"WID\x0a"
+_OVERLAP = b"WID\x0b"  # mask of |+> wires and a single complex overlap
 _RANKINGS = (_RANKED, _PROJECTED_RANKED, _HALF_RANKED)
 _ARCHIVES = (_RANKED_SHOTS, _PROJECTED_RANKED_SHOTS, _HALF_RANKED_SHOTS)
-_RECORDS = (_END, _PROJECTED_END) + _RANKINGS + _ARCHIVES
+_RECORDS = (_END, _PROJECTED_END, _OVERLAP) + _RANKINGS + _ARCHIVES
 _LAYOUT = struct.Struct(">QQ")  # input byte length, qubits
 _ARCHIVE_LAYOUT = struct.Struct(">QQQ")  # input byte length, qubits, ranked rows
 
@@ -54,10 +56,50 @@ class WidResult:
     amplitudes: dict[str, complex | wide.mpc]
     projected: bool = False
     probable_half: bool = False
+    overlap: tuple[str, wide.mpc] | None = None
 
     @property
     def top_only(self):
         return not self.shots
+
+
+@dataclass(frozen=True)
+class _DirectProduct:
+    factors: list[tuple[tuple[int, ...], object]]
+
+
+@dataclass(frozen=True)
+class _DirectRanking:
+    """A sealed amplitude readout without a joint sampler."""
+    register: int
+
+
+def _qasm2_width(text):
+    declarations = re.findall(r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", text)
+    if not declarations or any(int(size) == 0 for size in declarations):
+        raise ValueError("Expected positive qreg widths")
+    return sum(map(int, declarations))
+
+
+@dataclass(frozen=True)
+class WidSnapshot:
+    """Associate one saved integer with its request, including compact rankings."""
+
+    request_key: bytes
+    register: int
+
+    @staticmethod
+    def _key(request):
+        return sha256(request.to_bytes((request.bit_length() + 7) // 8, "big")).digest()
+
+    @classmethod
+    def capture(cls, request, register):
+        if _tag(request) != _START or _tag(register) not in _RECORDS:
+            raise ValueError("Expected a Wid request and completed record")
+        return cls(cls._key(request), register)
+
+    def matches(self, request):
+        return self.request_key == self._key(request)
 
 
 def _pack(tag, data):
@@ -105,7 +147,7 @@ def wid_jump(register: int, *, width=None, coupled=False, progress=None, with_ad
             return (terminal.register, terminal.address) if with_address else terminal.register
     address = advance(width, register & ((1 << width) - 1), -1)
     tag = _tag(register)
-    if tag in _RANKINGS:
+    if tag in _RANKINGS or tag == _OVERLAP:
         # Ranked exports contain only the selected words and coefficients.
         position = register >> width
     elif tag in (_END, _PROJECTED_END) + _ARCHIVES:
@@ -138,6 +180,7 @@ class WidOracle:
     tick: int = 0
     _bits: int = 0
     _coordinate: int | None = None
+    unavailable: str | None = None
 
     @classmethod
     def submit(cls, register: int):
@@ -154,15 +197,10 @@ class WidOracle:
         source = self.at_tick(0).register
         qasm, shots, _, top, _ = _request(source)
         if _is_qasm3(qasm):
-            # Scalar declarations and constant widths need the same resolution
-            # as the execution path. Never infer them from a qreg pattern.
-            _, n = circuit_from_qasm(qasm)
+            from .qasm3 import declared_qubits
+            n = declared_qubits(qasm.removeprefix("\ufeff"))
         else:
-            declarations = re.findall(
-                r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", _strip_qasm_comments(qasm))
-            n = sum(map(int, declarations))
-            if not n or any(int(size) == 0 for size in declarations):
-                raise ValueError("Expected positive qreg widths")
+            n = _qasm2_width(_strip_qasm_comments(qasm))
         # Coupled leaders can include a word even if a short run never draws it.
         slots = min(top, WID_LEADERS)
         if n < slots.bit_length():
@@ -198,6 +236,8 @@ class WidOracle:
         """Current coordinate of the submitted integer."""
         if self._coordinate is not None:
             return self._coordinate
+        if self.register.bit_length() <= self.input_bits:
+            return self.register
         return self.register & ((1 << self.input_bits) - 1)
 
     @property
@@ -212,47 +252,66 @@ class WidOracle:
         return execute_run(self.at_tick(0).register, rank_shots=True)
 
     def invoke(self, *, progress=None, allow_estimates=False, start_clock=None,
-               preview=None, publish=None):
+               preview=None, publish=None, jump_only=False):
         """Run the oracle on the calling thread while the clock advances independently."""
-        from .wid_jump import WID_LEADERS, WidWorkspaceExceeded, coupled_factors, leader_factors
-
         if self.tick:
             raise ValueError("Invoke the Wid oracle at tick zero")
         source = self.register
-        circuit, n, shots, seed, top, budget, draws = _program(source, None)
-        gates = _take_suffix(circuit)
-        clock = None
+        # The clock needs only the submitted integer, even during parsing.
+        clock = start_clock() if start_clock is not None else None
+        from .wid_jump import (WID_LEADERS, WidJumpUnavailable, WidWorkspaceExceeded,
+                               coupled_factors, leader_factors)
 
-        def launch():
-            nonlocal clock
-            clock = start_clock()
-
+        circuit, n, shots, seed, top, budget, draws = _program(source, None, jump_only=jump_only)
+        if isinstance(circuit, _DirectRanking):
+            value = circuit.register
+            if publish is not None:
+                publish(value)
+            yield value if clock is not None else (value << self.input_bits) | source
+            return
+        local = isinstance(circuit, _DirectProduct)
+        gates = () if local else _take_suffix(circuit)
         coupled = None
-        if start_clock and allow_estimates:
-            launch()
+        early = None
+        if local:
+            factors = circuit.factors
+            address = source if clock is None else clock.result
+            if shots and preview is not None:
+                preview(circuit, gates, n, top, budget, factors)
+        # Packed digits and verified kickback amplitudes can be read before
+        # sampling completes, including when estimates are disabled.
+        elif clock is not None and (allow_estimates or jump_only):
             try:
                 coupled = coupled_factors(circuit, budget // 8, source, self.input_bits,
                                           seeded=bool(shots))
             except WidWorkspaceExceeded:
                 pass  # The oracle can still evaluate independent wire groups.
             if preview is not None and (coupled is None or shots):
-                preview(circuit, gates, n, top, budget, coupled)
-        if coupled is None:
-            factors = leader_factors(circuit, budget=budget, seed=seed,
-                                     allow_estimates=allow_estimates, progress=progress,
-                                     rank_only=allow_estimates and not shots,
-                                     on_calculating=launch if start_clock and clock is None else None)
+                early = preview(circuit, gates, n, top, budget, coupled)
+        if not local and coupled is None:
+            try:
+                factors = leader_factors(circuit, budget=budget, seed=seed,
+                                         allow_estimates=allow_estimates, progress=progress,
+                                         rank_only=(allow_estimates or jump_only) and not shots,
+                                         jump_only=jump_only)
+            except WidJumpUnavailable:
+                if not jump_only or clock is None:
+                    raise
+                # Preserve a completed independent ranking, if one exists.
+                ranking = early.result() if early is not None else None
+                yield ranking if ranking is not None else clock.result()
+                return
             # Only the final archive needs the coordinate. Defer the lookup
             # until the amplitudes, shots and ranking have been computed.
             address = source if clock is None else clock.result
-        else:
+        elif coupled is not None:
             address, factors = coupled
         del circuit
         if coupled is not None and not shots:
             value = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
                              self.input_bits // 8, address)
-        elif allow_estimates or (not shots and any(group.phase_readout is not None
-                                                   for _, group in factors)):
+        elif (local or coupled is not None or allow_estimates or (jump_only and not shots) or
+              (not shots and any(group.phase_readout is not None for _, group in factors))):
             # A proven phase oracle already has the global leaders. Compact
             # runs can use them even if no shot happened to hit those words.
             value = _seeded_record(factors, gates, n, shots, seed, top, draws,
@@ -274,7 +333,7 @@ class WidOracle:
 
     @contextmanager
     def terminal(self, *, progress=None, allow_estimates=False, on_jump=None, on_address=None,
-                 on_preview=None):
+                 on_preview=None, jump_only=False):
         """Publish the jump during evaluation, then receive the sealed result."""
         origin = self.at_tick(0) if self.tick else self
         width = origin.input_bits
@@ -307,7 +366,9 @@ class WidOracle:
             address = clock.result()
             if advance(width, address, 1) != origin.register:
                 raise ValueError("Wid jump does not match the submitted request")
-            if coupled is not None:
+            if isinstance(circuit, _DirectProduct):
+                record = _sparse_ranking(coupled, gates, n, top)
+            elif coupled is not None:
                 # Read the actual inverse digits while the oracle draws shots.
                 coordinate, factors = coupled
                 if coordinate != address:
@@ -325,12 +386,14 @@ class WidOracle:
                 rows = {int.from_bytes(w, "big"): complex(a) for w, a in zip(packed, amps)}
                 words, values = _rank_outputs(rows, n, top)
                 record = _ranked_record(n, words, values)
-            if not finished.is_set():
+            if record is not None and not finished.is_set():
                 on_preview(record, read_run(record))
+                return record
 
         def preview(*args):
             nonlocal preview_task
             preview_task = worker.submit(read_early, *args)
+            return preview_task
 
         def publish(record):
             # The terminal observer sees the sealed readout before invoke
@@ -341,19 +404,29 @@ class WidOracle:
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wid-clock") as worker:
             with closing(origin.invoke(progress=progress, allow_estimates=allow_estimates,
+                                       jump_only=jump_only,
                                        preview=preview if on_preview is not None else None,
                                        publish=publish if allow_estimates and on_jump is not None else None,
                                        start_clock=launch)) as invocation:
-                position = next(invocation)
+                reason = None
+                try:
+                    position = next(invocation)
+                except QASMExpansionError as exc:
+                    if not jump_only or clock is None:
+                        raise
+                    # The address has already been published. Keep the same
+                    # coordinate without retaining the compiler's traceback.
+                    position = clock.result()
+                    reason = f"Wid could not evaluate this program directly. {exc}"
                 finished.set()
                 address = clock.result()
                 if preview_task is not None:
                     preview_task.result()
-                yield replace(origin, register=position, tick=-1, _bits=width,
-                              _coordinate=address if _tag(position) in _RANKINGS else None)
+                yield replace(origin, register=position, tick=-1, _bits=width, unavailable=reason,
+                              _coordinate=address if _tag(position) in _RANKINGS + (_OVERLAP,) else None)
 
     def at_tick(self, tick: int, *, progress=None):
-        """Seek directly in virtual time. No intervening ticks are dispatched."""
+        """Seek by integer arithmetic alone. Use terminal() to evaluate a request."""
         tick = index(tick)
         # Treat the positive end of the cycle and -1 as the same position.
         if tick != -1 and tick.bit_length() >= self.clock_bits:
@@ -363,15 +436,12 @@ class WidOracle:
         delta = tick - self.tick
         if not delta:
             return self
-        if tick == -1:
-            with self.terminal(progress=progress) as endpoint:
-                return endpoint
         width = self.input_bits
         position = advance(width, self.address, delta)
-        return replace(self, register=position, tick=tick, _bits=width, _coordinate=None)
+        return replace(self, register=position, tick=tick, _bits=width, _coordinate=None, unavailable=None)
 
     def jump(self) -> int:
-        """Integer-only interface to the oracle clock."""
+        """Seek without evaluation, retaining the payload of an already sealed endpoint."""
         return self.at_tick(-1).register
 
     def first_fields(self, position: int):
@@ -417,14 +487,28 @@ class WidOracle:
 
 
 def read_position(register: int, *, on_raw=None, on_jump=None, on_address=None, on_preview=None,
-                  progress=None, allow_estimates=False) -> tuple[int, WidResult | None]:
-    """Publish the clock coordinate independently of the completed oracle record."""
+                  progress=None, allow_estimates=False, evaluate=True, jump_only=False,
+                  saved: WidSnapshot | None = None) -> tuple[int, WidResult | None]:
+    """Read a record, or jump a request and optionally evaluate it."""
     register = index(register)
     tag = _tag(register)
     if tag in _RECORDS:
         return register, read_run(register)
     if tag == _START:
         submitted = WidOracle.submit(register)
+        # The request's clock does not encode the estimates switch. An exact
+        # execution must never substitute a previous projected result.
+        if saved is not None and saved.matches(register):
+            kind = _tag(saved.register)
+            reusable = jump_only if kind == _OVERLAP else (
+                allow_estimates or kind in (_END, _RANKED, _RANKED_SHOTS))
+            if not evaluate or reusable:
+                return saved.register, read_run(saved.register)
+        if not evaluate:
+            endpoint = submitted.at_tick(-1)
+            if on_address is not None:
+                on_address(endpoint.register)
+            return _inspect_position(endpoint.register, endpoint, on_raw)
         published = None
 
         def publish(value, result):
@@ -436,6 +520,7 @@ def read_position(register: int, *, on_raw=None, on_jump=None, on_address=None, 
             on_jump(value, result)
 
         with submitted.terminal(progress=progress, allow_estimates=allow_estimates,
+                                jump_only=jump_only,
                                 on_address=on_address, on_preview=on_preview,
                                 on_jump=publish if on_jump is not None else None) as oracle:
             if published is not None and published[0] == oracle.register:
@@ -446,13 +531,17 @@ def read_position(register: int, *, on_raw=None, on_jump=None, on_address=None, 
     source = advance(width, register, 1)
     if _tag(source) == _START:
         oracle = replace(WidOracle.submit(source), register=register, tick=-1, _bits=width)
-        return _inspect_position(register, oracle, on_raw)
+        return _inspect_position(register, oracle, on_raw, saved=saved)
     return _inspect_position(wid_jump(register), None, on_raw)
 
 
-def _inspect_position(endpoint, oracle, on_raw):
+def _inspect_position(endpoint, oracle, on_raw, *, saved=None):
     if _tag(endpoint) in _RECORDS:
         return endpoint, read_run(endpoint)
+    if saved is not None:
+        source = advance((endpoint.bit_length() + 7) & ~7, endpoint, 1)
+        if saved.matches(source):
+            return saved.register, read_run(saved.register)
     if on_raw is not None:
         on_raw(endpoint, oracle)
     return endpoint, None
@@ -601,14 +690,67 @@ def _request(register):
     return qasm, shots, seed, top, draws
 
 
-def _program(register, workspace_mib):
+def _direct_product(text, workspace_mib, rank_only):
+    """Read compact loop components or walk a chain twice from its source."""
+    from .wid_jump import _OracleGroup, _WORKING_TERMS, _ROW_BYTES, WID_LEADERS, _local_unitary
+    from .wid_chain import chain_readout
+
+    if _is_qasm3(text):
+        from .qasm3 import declared_qubits, iter_chain_gates, local_loop_product
+
+        product = local_loop_product(text, workspace_mib)
+        if product is not None:
+            n, groups = product
+            return n, [(wires, _OracleGroup.from_state(state))
+                       for wires, state in sorted(groups.items())]
+        n = declared_qubits(text)
+        operations = partial(iter_chain_gates, text, workspace_mib)
+    else:
+        from .qasm import iter_flat_gates
+
+        text = _strip_qasm_comments(text)
+        if "{" in text or not re.search(r"\b(?:cz|cp|cu1|rzz)\b", text, re.I):
+            return None
+        n = _qasm2_width(text)
+        operations = partial(iter_flat_gates, text)
+    if n < _WORKING_TERMS.bit_length():
+        return None
+    budget = min(_ROW_BYTES, (workspace_mib << 20) // 3)
+    chain = chain_readout(n, operations, budget, _local_unitary, WID_LEADERS if rank_only else 0)
+    if chain is not None:
+        return n, [(tuple(range(n)), _OracleGroup.from_chain(chain))]
+    return None
+
+
+def _program(register, workspace_mib, *, jump_only=False):
     qasm, shots, seed, top, draws = _request(register)
-    circuit, n = circuit_from_qasm(qasm)
-    if circuit.qasm_mid_measurement:
-        raise ValueError("Wid Step requires terminal measurements")
     size_mib = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
     if size_mib < 1:
         raise ValueError("Wid Step workspace must be a positive number of MiB")
+    if jump_only:
+        text = qasm.removeprefix("\ufeff")
+        product = _direct_product(text, size_mib, not shots)
+        if product is not None:
+            n, factors = product
+            return _DirectProduct(factors), n, shots, seed, top, size_mib << 20, draws
+        if _is_qasm3(text):
+            from .qasm3 import WorkOverlap, symmetric_peaks
+            from .wid_jump import WID_LEADERS, _WORKING_TERMS
+
+            peaks = symmetric_peaks(text, size_mib, min(top, WID_LEADERS), allow_overlap=True)
+            if isinstance(peaks, WorkOverlap):
+                record = _overlap_record(peaks.ket, peaks.value)
+                return _DirectRanking(record), len(peaks.ket), 0, seed, top, size_mib << 20, draws
+            if peaks is not None:
+                n, words, coefficients, width = peaks
+                # Preserve the regular shot sampler when its complete input
+                # support fits. A peak by itself cannot supply shot counts.
+                if not shots or width >= _WORKING_TERMS.bit_length():
+                    record = _ranked_record(n, words, coefficients)
+                    return _DirectRanking(record), n, 0, seed, top, size_mib << 20, draws
+    circuit, n = circuit_from_qasm(qasm, workspace_mib=size_mib, fold_repeats=jump_only)
+    if circuit.qasm_mid_measurement:
+        raise ValueError("Wid Step requires terminal measurements")
     return circuit, n, shots, seed, top, size_mib << 20, draws
 
 
@@ -715,8 +857,10 @@ def _sparse_products(factors, n, top):
 
 
 def _sparse_ranking(factors, gates, n, top):
-    """Rank complete local supports before applying the reversible readout."""
-    if any(group.basis is not None or group.projected for _, group in factors):
+    """Rank complete local supports or proven local leaders before readout."""
+    if any(group.projected or (group.basis is not None and
+                               getattr(group.basis, "ranked", None) is None)
+           for _, group in factors):
         return None
     count = 1
     for _, group in factors:
@@ -951,6 +1095,13 @@ def _seal(data, size, n, address, *, projected=False):
     return int.from_bytes(data, "big")
 
 
+def _overlap_record(ket, value):
+    """Use a distinct record type so a plus sign can never be read as a one."""
+    mask = np.packbits([q == "+" for q in ket]).tobytes()
+    field, data = encode_coefficients([value])
+    return _pack(_OVERLAP, _LAYOUT.pack(len(ket), field) + mask + data)
+
+
 def _ranked_record(n, packed_rows, amps, *, projected=False, probable_half=False):
     """Seal only the selected words and their complex coefficients, in rank order."""
     count = len(amps)
@@ -1019,6 +1170,19 @@ def _decode_ranking(n, count, rows, amplitudes, limit=None):
 def read_run(register: int) -> WidResult:
     """Recover a completed run without a circuit, checkpoint, RNG or simulation."""
     tag = _tag(index(register))
+    if tag == _OVERLAP:
+        data = _unpack(register, tag)
+        if len(data) < _LAYOUT.size:
+            raise ValueError("Truncated Wid overlap")
+        n, field = _LAYOUT.unpack_from(data)
+        count, slot = coefficient_layout(field)
+        end = _LAYOUT.size + (n + 7) // 8
+        if not n or count != 1 or len(data) != end + slot:
+            raise ValueError("Invalid Wid overlap dimensions")
+        mask = np.unpackbits(np.frombuffer(data[_LAYOUT.size:end], dtype=np.uint8), count=n)
+        ket = "".join("+" if q else "0" for q in mask)
+        value, = decode_coefficients(data[end:], 1, 1)
+        return WidResult("", 0, 1, (), {}, {}, overlap=(ket, value))
     if tag in _RANKINGS:
         amplitudes = read_top(register, limit=None)
         return WidResult("", 0, len(amplitudes), (), {}, amplitudes, tag != _RANKED, tag == _HALF_RANKED)

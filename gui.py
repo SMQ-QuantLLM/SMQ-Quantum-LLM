@@ -45,7 +45,7 @@ from .gates import (
     probe_gates,
 )
 from .model import ModelConfig, QuantumLLM, count_params, register_states
-from .qasm import _LazyInstructions, circuit_from_qasm
+from .qasm import QASMExpansionError, _LazyInstructions, _is_qasm3, circuit_from_qasm
 from .simulator import LLMQuantumSimulator
 from .teacher import OBS_DIM, teacher_amplitudes, teacher_probs
 from .tensor_register import TensorBudgetExceeded
@@ -280,8 +280,11 @@ class _StudioJobs:
     _wid_value = None
     _wid_width = 0
     _wid_early = None
+    _wid_saved = None
     _projected_titles = {"exact_amp": "Estimated amplitude", "exact_mag": "Est. |ψ|",
                          "exact_phase": "Estimated phase", "exact_prob": "Est. P"}
+    _overlap_titles = {"bits": "Product state", "exact_amp": "Overlap",
+                       "exact_mag": "|Overlap|", "exact_prob": "|Overlap|²"}
 
     def _wid_hex(self):
         return f"0x{self._wid_value:0{self._wid_width // 4}x}"
@@ -296,6 +299,8 @@ class _StudioJobs:
             # A new run may have started after the jump exposed its address.
             if run is not getattr(self, "_stop_amplitudes", None):
                 return None, None
+            if kind == "result" and isinstance(value, dict) and "wid_snapshot" in value:
+                self._wid_saved = value.pop("wid_snapshot")
         return kind, value
 
     def _raw_wid(self, value, oracle):
@@ -307,15 +312,27 @@ class _StudioJobs:
             summary = Message("Wid · Virtual tick 2^{:,} − 1 · {}", oracle.clock_bits, preview)
         self.q.put(("wid_position", (value, width, summary, note)))
 
-    def _read_wid(self, text, shots, seed, top, *, top_only=False, allow_estimates=False, stop=None):
-        """Jump a submitted request or reopen the stored readout."""
-        from .wid_register import encode_run, read_position
+    def _read_wid(self, text, shots, seed, top, *, top_only=False, allow_estimates=False,
+                  jump_only=False, stop=None):
+        """Run QASM or inspect a pasted integer at its saved position."""
+        from .wid_register import WidOracle, WidSnapshot, _inspect_position, encode_run
 
         started = time.perf_counter()
         if text.lstrip().startswith(("0x", "0X")):
-            source = int(text.strip(), 16)
-        else:
-            source = encode_run(text, shots, seed, top, top_only=top_only or shots == 0)
+            # Pasted integers are read-only, even when they contain a request.
+            value = int(text.strip(), 16)
+            if not value:
+                raise ValueError("Expected a positive Wid register")
+            value, result = _inspect_position(value, None, self._raw_wid,
+                                              saved=self._wid_saved if jump_only else None)
+            if result is not None:
+                self._post_wid(stop, "result", self._wid_result(value, result, started))
+            return
+
+        source = encode_run(text, shots, seed, top, top_only=top_only or shots == 0)
+        width = (source.bit_length() + 7) & ~7
+        summary = Message("Jump read · {:,} bits", width)
+        early_read = jump_only or allow_estimates
         last = 0.
         def progress(kind, index, size, step, steps):
             nonlocal last
@@ -330,6 +347,9 @@ class _StudioJobs:
             if kind == "blocks":
                 note = Message("Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time",
                                index + 1, size)
+            elif jump_only:
+                note = (Message("Wid Step · Gate {:,} of {:,}", index + 1, size) if kind == "gates"
+                        else Message("Wid Step · Stage {:,} of {:,}", step + 1, steps))
             elif kind == "gates":
                 note = Message("Wid Step · Full interference · Gate {:,} of {:,}", index + 1, size)
             else:
@@ -337,6 +357,13 @@ class _StudioJobs:
             self._post_wid(stop, "exact_progress", note)
 
         published = None
+        address = None
+
+        def completed(value, result):
+            data = self._wid_result(value, result, started)
+            if address is not None:
+                data["wid_snapshot"] = WidSnapshot.capture(source, value)
+            self._post_wid(stop, "result", data)
 
         def publish(position, early=None):
             nonlocal published
@@ -346,50 +373,72 @@ class _StudioJobs:
                 raw = hex(position)
                 caption = (Message("Copy Wid amplitudes · {:,} states", len(early.amplitudes))
                            if early.top_only else Message("Copy Wid archive · {:,} shots", len(early.shots)))
+                if early.overlap is not None:
+                    caption = "Copy Wid overlap"
             else:
                 width = (source.bit_length() + 7) // 8
                 raw = f"0x{position:0{2*width}x}"
                 preview = raw if len(raw) <= 20 else raw[:10] + "…" + raw[-8:]
-                caption = (Message("Copy jump address · {}", preview) if allow_estimates
+                caption = (Message("Copy jump address · {}", preview) if early_read
                            else Message("Copy jump · {} · No record", preview))
             self._post_wid(stop, "wid_jump", (raw, caption))
             if early is not None:
-                self._post_wid(stop, "result", self._wid_result(position, early, started))
+                completed(position, early)
                 published = position
 
         def read_jump(position):
-            def show_request(value, oracle):
-                # Decode the request at the jumped address without rerunning it.
-                summary = Message("Jump read · {:,} qubits · {:,} bits", oracle.qubits,
-                                  oracle.input_bits)
-                if allow_estimates:
-                    note = "No shots or amplitudes stored yet. The oracle is running in the background."
-                    self._post_wid(stop, "wid_position", (value, oracle.input_bits, summary, note))
-                else:
-                    self._post_wid(stop, "status", summary)
-
-            publish(*read_position(position, on_raw=show_request))
+            nonlocal address
+            address = position
+            # Reporting the address must never start a second QASM 3 compiler.
+            label = summary if _is_qasm3(text) else Message(
+                "Jump read · {:,} qubits · {:,} bits", WidOracle.submit(source).qubits, width)
+            if early_read:
+                note = "No shots or amplitudes stored yet. The oracle is running in the background."
+                self._post_wid(stop, "wid_position", (position, width, label, note))
+            else:
+                self._post_wid(stop, "status", label)
+            publish(position)
 
         def preview(position, ranking):
             result = self._wid_result(position, ranking, started)
             result["sampling_note"] = "Wid Step · Early amplitudes · Oracle running"
             self._post_wid(stop, "result", result)
 
-        value, result = LLMQuantumSimulator.wid_step(
-            source, on_raw=self._raw_wid, on_jump=publish if allow_estimates else None,
-            on_address=read_jump, on_preview=preview if allow_estimates else None,
-            allow_estimates=allow_estimates, progress=progress)
+        def address_only(position, endpoint):
+            note = ("No early amplitudes available. Jump only skipped full interference."
+                    if endpoint.unavailable is None else
+                    Message("Address only. The oracle produced no shots or amplitudes. {}", endpoint.unavailable))
+            self._post_wid(stop, "wid_position", (position, width, summary, note))
+
+        try:
+            value, result = LLMQuantumSimulator.wid_step(
+                source, on_raw=address_only if jump_only else self._raw_wid,
+                on_jump=publish if allow_estimates else None, jump_only=jump_only,
+                on_address=read_jump, on_preview=preview if early_read else None,
+                saved=self._wid_saved if jump_only else None,
+                allow_estimates=allow_estimates, progress=progress)
+        except QASMExpansionError as exc:
+            if address is None:
+                raise
+            note = Message("Address only. The oracle produced no shots or amplitudes. {}", str(exc))
+            self._post_wid(stop, "wid_position", (address, width, summary, note))
+            return
         if value == published:
             return
         if stop is not None and stop.is_set():
             raise InterruptedError
         if result is None:
             return
-        self._post_wid(stop, "result", self._wid_result(value, result, started))
+        completed(value, result)
 
     @staticmethod
     def _wid_result(value, result, started):
-        if result.probable_half:
+        values = result.amplitudes
+        if result.overlap is not None:
+            ket, amplitude = result.overlap
+            values = {ket: amplitude}
+            note = "Wid Step · Overlap only · |0⟩ on measured wires, |+⟩ on the rest · No bitstring ranking"
+        elif result.probable_half:
             note = "Wid Step · Approximate · Shots conditioned on the estimated upper half"
         elif result.projected:
             note = "Wid Step · Approximate · Samples ranked by estimated probability"
@@ -397,8 +446,9 @@ class _StudioJobs:
             note = ("Wid Step · Top states only" if result.top_only
                     else "Wid Step · Amplitudes and ordered shots")
         return dict(
-            n=len(next(iter(result.amplitudes))), gates=0, shots=len(result.shots), top=result.top,
-            counts=result.counts, exact_amp_map=result.amplitudes, wid_register=value,
+            n=len(next(iter(values))), gates=0, shots=len(result.shots), top=result.top,
+            counts=result.counts, exact_amp_map=values, wid_register=value,
+            wid_overlap=result.overlap is not None,
             triple_moments="wid", neural_amplitudes=False,
             top_only=result.top_only,
             sampling_note=note, wid_projected=result.projected,
@@ -538,7 +588,7 @@ class _StudioJobs:
 
     def _start_execution(self, qasm, sim, ck, shots, temp, seed, top, compare,
                          triple_moments=None, *, neural_amplitudes=False, one_shot=False,
-                         wid_top_only=False, wid_estimates=False):
+                         wid_top_only=False, wid_estimates=False, wid_jump_only=False):
         stop = self._stop_amplitudes = threading.Event()
 
         def work() -> None:
@@ -547,7 +597,7 @@ class _StudioJobs:
                 if triple_moments == "wid":
                     try:
                         self._read_wid(qasm, shots, seed, top, top_only=wid_top_only,
-                                       allow_estimates=wid_estimates, stop=stop)
+                                       allow_estimates=wid_estimates, jump_only=wid_jump_only, stop=stop)
                     except InterruptedError:
                         self._post_wid(stop, "exact_stopped", None)
                     except Exception as e:
@@ -1004,7 +1054,7 @@ class _StudioJobs:
             lamp = llm_amp_map.get(bstr, 0j) if llm_amp_map is not None else None
             lmag = abs(lamp) if lamp is not None else res.get("magnitude_estimates", {}).get(bstr)
             lphase = (math.atan2(lamp.imag, lamp.real) if lmag else 0.0) if lamp is not None else None
-            idx = int(bstr, 2) if n <= 20 else -1
+            idx = int(bstr, 2) if n <= 20 and not res.get("wid_overlap") else -1
             lprob = lmag * lmag if lmag is not None else None
             if llm_probs is not None and idx >= 0:
                 lprob = float(llm_probs[idx])
@@ -1045,9 +1095,13 @@ class _StudioJobs:
             if res.get("triple_moments") is not None:
                 columns = (["bitstring"] if res.get("top_only") else
                            ["bitstring", "shots_count", "sampled_prob", "sampling"])
+                if res.get("wid_overlap"):
+                    columns = ["product_ket"]
                 source = "exact" if res.get("exact_amp_map") is not None else "llm"
                 if res.get(source + "_amp_map") is not None:
                     label = "estimated" if res.get("wid_projected") else source
+                    if res.get("wid_overlap"):
+                        label = "overlap"
                     columns.extend(label + suffix for suffix in ("_amp_real", "_amp_imag", "_mag", "_phase_rad", "_prob"))
                 elif res.get("magnitude_estimates"):
                     columns.extend(["estimated_magnitude", "estimated_probability"])
@@ -1381,6 +1435,10 @@ class SMQLLMGuiApp(_StudioJobs):
         self.wid_estimates = ttk.Checkbutton(self.wid_options, text="Allow estimates",
                                              variable=self.var_wid_estimates)
         self.wid_estimates.grid(row=0, column=2, padx=8)
+        self.var_wid_jump_only = tk.BooleanVar(value=False)
+        self.wid_jump_only = ttk.Checkbutton(self.wid_options, text="Jump only",
+                                             variable=self.var_wid_jump_only, command=self._sampling_changed)
+        self.wid_jump_only.grid(row=0, column=3, padx=8)
         self.wid_early = ttk.Button(self.wid_options, command=self._copy_wid_jump)
         self.wid_early.grid(row=1, column=0, columnspan=3, sticky="ew")
         self.wid_early.grid_remove()
@@ -1575,6 +1633,8 @@ class SMQLLMGuiApp(_StudioJobs):
                 title = {"llm_mag": "Est. |ψ|", "llm_prob": "Est. P"}.get(column, title)
             if self.last and self.last.get("wid_projected"):
                 title = self._projected_titles.get(column, title)
+            if self.last and self.last.get("wid_overlap"):
+                title = self._overlap_titles.get(column, title)
             self.tree.heading(column, text=self.ui(title))
 
     # ------------------------------------------------------------------ Actions
@@ -1662,6 +1722,7 @@ class SMQLLMGuiApp(_StudioJobs):
             self.wid_options.grid()
             self.wid_copy.configure(state="disabled" if self.busy or self._wid_value is None else "normal")
             self.wid_top.configure(state="disabled" if self.busy else "normal")
+            self.wid_jump_only.configure(state="disabled" if self.busy else "normal")
             self.wid_estimates.configure(state="disabled" if self.busy else "normal")
         else:
             self.wid_options.grid_remove()
@@ -1757,7 +1818,8 @@ class SMQLLMGuiApp(_StudioJobs):
         if order == "wid" and qasm.lstrip().startswith(("0x", "0X")):
             self.ui.bind(self.var_eta.set, "")
             self._set_busy(True, "Reading Wid register…")
-            self._start_execution(qasm, None, None, None, None, None, None, False, triple_moments=order)
+            self._start_execution(qasm, None, None, None, None, None, None, False, triple_moments=order,
+                                  wid_jump_only=self.var_wid_jump_only.get())
             return
         if self.sim is None and not wid:
             self.init_fresh_model(silent=True)
@@ -1791,7 +1853,8 @@ class SMQLLMGuiApp(_StudioJobs):
         self._start_execution(qasm, sim, ck, shots, temp, seed, top, compare, triple_moments=order,
                               neural_amplitudes=not wid and self.var_neural_amps.get(),
                               one_shot=not wid and self.var_one_shot.get(), wid_top_only=top_only,
-                              wid_estimates=wid and self.var_wid_estimates.get())
+                              wid_estimates=wid and self.var_wid_estimates.get(),
+                              wid_jump_only=wid and self.var_wid_jump_only.get())
 
     # ------------------------------------------------------------------ Polling & Display
     def _poll(self) -> None:
@@ -2008,7 +2071,9 @@ class SMQLLMGuiApp(_StudioJobs):
                 ),
             )
 
-        if res.get("top_only"):
+        if res.get("wid_overlap"):
+            metrics = Message("{:,} qubits · One overlap · {:.1f} ms", res["n"], res["elapsed_ms"])
+        elif res.get("top_only"):
             metrics = Message("{:,} qubits · {:,} ranked states · {:.1f} ms", res["n"], len(rows), res["elapsed_ms"])
         elif res.get("triple_moments") == "wid":
             metrics = Message("{:,} qubits · {:,} stored shots · {:.1f} ms", res["n"], res["shots"], res["elapsed_ms"])
@@ -2120,7 +2185,8 @@ class SMQLLMGuiApp(_StudioJobs):
         c.create_text(
             left + 6,
             14,
-            text=self.ui("Sampler |ψ| preview at unit temperature · Can be highly inaccurate"
+            text=self.ui("Overlap" if res.get("wid_overlap") else
+                         "Sampler |ψ| preview at unit temperature · Can be highly inaccurate"
                          if res.get("magnitude_estimates") else
                          "Amplitude Magnitude |ψ(x)| & Quantum Phase φ = arg(ψ)  [Bar Fill = Phase Angle, Dial = Phasor e^{iφ}]"),
             anchor="w",
@@ -2213,7 +2279,8 @@ class SMQLLMGuiApp(_StudioJobs):
         if not res.get("magnitude_estimates"):
             self._draw_phase_wheel(c, w - 54, top + 54, 28)
         c.create_rectangle(w - 95, top + 108, w - 83, top + 118, fill=THEME["accent"], outline=THEME["accent_hi"])
-        c.create_text(w - 78, top + 113, text=self.ui("Est. |ψ|" if res.get("wid_projected") else
+        c.create_text(w - 78, top + 113, text=self.ui("|Overlap|" if res.get("wid_overlap") else
+                                                    "Est. |ψ|" if res.get("wid_projected") else
                                                     "Exact |ψ|" if exact_only else "LLM |ψ|"),
                       anchor="w", fill=THEME["text"], font=("Sans", 8))
         if has_exact:
@@ -2229,7 +2296,8 @@ class SMQLLMGuiApp(_StudioJobs):
         if res["llm_amp_map"] is not None:
             series.insert(0, ("LLM |ψ|²", "llm_prob", THEME["accent"]))
         if res["exact_probs"] is not None or res.get("exact_amp_map") is not None:
-            series.append(("Est. P" if res.get("wid_projected") else "Exact |ψ|²",
+            series.append(("|Overlap|²" if res.get("wid_overlap") else
+                           "Est. P" if res.get("wid_projected") else "Exact |ψ|²",
                            "exact_prob", THEME["exact_bar"]))
         ymax = max(r[key] or 0.0 for r in rows for _, key, _ in series) * 115 / 100 or 1.0
 
@@ -2252,7 +2320,8 @@ class SMQLLMGuiApp(_StudioJobs):
         c.create_text(
             left + 6,
             14,
-            text=self.ui("Estimated probabilities" if res.get("wid_projected") else
+            text=self.ui("|Overlap|²" if res.get("wid_overlap") else
+                         "Estimated probabilities" if res.get("wid_projected") else
                          "Born probabilities" if res.get("top_only") else
                          "Sampled shot frequencies" if shots_only else "Born Probabilities |ψ(x)|² & Sampled Shot Frequencies"),
             anchor="w",

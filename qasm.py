@@ -26,6 +26,10 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PRIMITIVE_COST_CACHE: dict[tuple[str, int], int] = {}
 
 
+class QASMExpansionError(ValueError):
+    """The requested gate list would exceed the compiler workspace."""
+
+
 @dataclass(slots=True)
 class BodyStmt:
     """One executable statement inside a custom OpenQASM gate body."""
@@ -662,9 +666,13 @@ def _strip_qasm_comments(text: str) -> str:
 
 def _scan_qasm_structure(text: str) -> tuple[dict[str, GateDef], list[tuple[str, int, int]]]:
     """Separate gate-definition blocks from top-level statements structurally."""
-    text = _strip_qasm_comments(text)
     registry: dict[str, GateDef] = {}
-    top: list[tuple[str, int, int]] = []
+    top = list(_iter_qasm_structure(_strip_qasm_comments(text), registry))
+    return registry, top
+
+
+def _iter_qasm_structure(text, registry):
+    """Yield statements with their source positions from comment-free text."""
     tracker = _LineTracker(text)
     i = 0
     n = len(text)
@@ -704,9 +712,8 @@ def _scan_qasm_structure(text: str) -> tuple[dict[str, GateDef], list[tuple[str,
         j = _scan_statement_end(text, i, n)
         stmt = text[i:j].strip()
         if stmt:
-            top.append((stmt, i, line))
+            yield stmt, i, line
         i = j + 1
-    return registry, top
 
 
 def _resolve_top_operands(
@@ -1112,7 +1119,7 @@ def _is_qasm3(text: str) -> bool:
     return bool(re.compile(r"OPENQASM\s+3\b").match(text, prefix.end()))
 
 
-def circuit_from_qasm(text: str):
+def circuit_from_qasm(text: str, *, workspace_mib=None, fold_repeats=False):
     """Parse OpenQASM 2.x or static OpenQASM 3.0 into a QuantumCircuit.
 
     Custom ``gate`` definitions of arbitrary arity are stored once in a
@@ -1124,17 +1131,40 @@ def circuit_from_qasm(text: str):
     text = text.removeprefix("\ufeff")
     if _is_qasm3(text):
         from .qasm3 import parse_static
-        return parse_static(text)
+        return parse_static(text, workspace_mib=workspace_mib, fold_repeats=fold_repeats)
     registry, top = _scan_qasm_structure(text)
     macro_costs = _validate_gate_registry(registry)
 
     qregs: dict[str, tuple[int, int]] = {}
     cregs: dict[str, tuple[int, int]] = {}
-    total_qubits = 0
-    total_cbits = 0
     invocations: list[_TopInvocation] = []
     total_primitives = 0
-    measured = mid_measurement = False
+    mid_measurement = False
+    for name, params, qubits, location, cost, measured in _iter_qasm2_calls(
+            top, registry, macro_costs, qregs, cregs):
+        total_primitives += cost
+        mid_measurement |= measured
+        invocations.append(_TopInvocation(name, params, qubits, location))
+    return _assemble(invocations, registry, total_primitives, qregs, cregs, mid_measurement, "2.0")
+
+
+def iter_flat_gates(text):
+    """Resolve a flat, comment-free OpenQASM 2 source one call at a time."""
+    if "{" in text:
+        raise ValueError("Flat source expected")
+    top = _iter_qasm_structure(text, {})
+    for name, params, wires, _, _, measured in _iter_qasm2_calls(top, {}, {}, {}, {}):
+        if measured:
+            raise ValueError("Wid Step requires terminal measurements")
+        if len(set(wires)) != len(wires) or not all(math.isfinite(v) for v in params):
+            raise ValueError(f"Invalid gate {name} on wires {wires}")
+        canonical, args = _qasm_gate(name, params)
+        yield canonical, wires, tuple(args)
+
+
+def _iter_qasm2_calls(top, registry, macro_costs, qregs, cregs):
+    total_qubits = total_cbits = 0
+    measured = False
 
     for stmt, offset, line in top:
         if _starts_keyword(stmt, "openqasm"):
@@ -1188,7 +1218,6 @@ def circuit_from_qasm(text: str):
                 )
             continue
 
-        mid_measurement |= measured
         name, param_exprs, operands = _parse_call_statement(stmt, f"line {line}")
         params = tuple(_qasm_eval(expr) for expr in param_exprs)
         qubit_sets = _resolve_top_operands(operands, qregs, f"gate call at line {line}")
@@ -1212,13 +1241,10 @@ def circuit_from_qasm(text: str):
                         f"gate {name!r} expects {arity} qubit(s), got {len(qubits)}"
                     )
                 unit_cost = _primitive_leaf_cost(name, len(params))
-            total_primitives += unit_cost
-            invocations.append(_TopInvocation(name, params, qubits, (line, offset)))
+            yield name, params, qubits, (line, offset), unit_cost, measured
 
     if total_qubits < 1:
         raise ValueError("no qreg found in QASM input")
-
-    return _assemble(invocations, registry, total_primitives, qregs, cregs, mid_measurement, "2.0")
 
 
 def _assemble(invocations, registry, total_primitives, qregs, cregs, mid_measurement, version):

@@ -35,6 +35,10 @@ class WidWorkspaceExceeded(ValueError):
     """The packed inverse would exceed the available working storage."""
 
 
+class WidJumpUnavailable(Exception):
+    """The remaining group needs an evaluation excluded by Jump only."""
+
+
 def _check(need, budget):
     if need > budget:
         estimate = (f"{(need + 1048575) >> 20:,} MiB" if need < 1 << 50
@@ -1845,8 +1849,30 @@ def _seeded_program(ops, n):
 class _OracleGroup:
     """A group sampler. Leading outputs are chosen only after the joint draw."""
 
+    @classmethod
+    def from_chain(cls, chain):
+        group = cls.__new__(cls)
+        group.basis, group.phase_readout = chain, None
+        group.projected = group.uniform_h = False
+        if chain.ranked is not None:
+            group.words, group.amplitudes = chain.ranked
+        return group
+
+    @classmethod
+    def from_state(cls, state):
+        """Read a connected group's joint amplitudes in ascending wire order."""
+        group = cls.__new__(cls)
+        group.basis = group.phase_readout = None
+        group.projected = group.uniform_h = False
+        keys = [i for i, a in enumerate(state) if a]
+        width = len(state).bit_length() - 1
+        if not keys or len(state) != 1 << width:
+            raise ValueError("Invalid Wid component state")
+        group._distribution(keys, width, np.asarray([state[i] for i in keys], complex))
+        return group
+
     def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None,
-                 rank_only=False):
+                 rank_only=False, jump_only=False):
         state = {0: (1, 0)}
         self.uniform_h = _uniform_h(ops)
         self.projected = False
@@ -1854,7 +1880,7 @@ class _OracleGroup:
         n = 1 + max((q for _, qs, _ in ops for q in qs), default=-1)
         # Prefer a lower-precision coherent sum over switching to path
         # estimates when all coefficients still fit in the same byte budget.
-        precision = next((dt for dt in (np.complex128, np.complex64)
+        precision = None if jump_only else next((dt for dt in (np.complex128, np.complex64)
                           if (dt is np.complex128 or allow_estimates)
                           and (row_bytes >> n) >= np.dtype(dt).itemsize), None)
         pack_at = _row_threshold(n) if precision else None
@@ -1877,6 +1903,15 @@ class _OracleGroup:
                 self.amplitudes = self.phase_readout.amplitudes
                 return
         ops = _oracle_program(ops, n)
+        if jump_only and n >= _WORKING_TERMS.bit_length():
+            from .wid_chain import chain_readout
+
+            self.basis = chain_readout(n, lambda: iter(ops), row_bytes, _local_unitary,
+                                       WID_LEADERS if rank_only else 0)
+            if self.basis is not None:
+                if self.basis.ranked is not None:
+                    self.words, self.amplitudes = self.basis.ranked
+                return
         prefix, tail = _final_rotations(ops, n)
         for idx, (name, qs, params) in enumerate((*prefix, *tail)):
             if idx == len(prefix):
@@ -1932,6 +1967,8 @@ class _OracleGroup:
                         self._distribution(keys, n, amps / norm)
                         return
                 if not allow_estimates:
+                    if jump_only:
+                        raise WidJumpUnavailable
                     from .wid_interference import full_readout
                     self.basis = full_readout(n, ops, budget, progress)
                     return
@@ -1970,7 +2007,7 @@ class _OracleGroup:
 
 
 def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progress=None,
-                   on_calculating=None, rank_only=False):
+                   on_calculating=None, rank_only=False, jump_only=False):
     """Use the same CZ cancellation and wire groups for both readout modes."""
     groups = _groups(circuit, None, None, ranked=True)
     if on_calculating is not None:
@@ -1986,9 +2023,12 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
         if key not in leaders:
             group = leaders[key] = _OracleGroup(
                 ops, row_bytes, seed=seed, budget=budget,
-                allow_estimates=allow_estimates, progress=progress, rank_only=rank_only)
+                allow_estimates=allow_estimates, progress=progress, rank_only=rank_only,
+                jump_only=jump_only)
             if isinstance(group.basis, _CoherentRows):
                 row_bytes -= group.basis.rows.nbytes
+            elif hasattr(group.basis, "ranked"):
+                row_bytes = max(0, row_bytes - len(wires) * 1024)
             elif group.phase_readout is not None:
                 row_bytes = max(0, row_bytes - 256 * len(group.phase_readout.nodes)
                                 - getattr(group.phase_readout, "nbytes", 0)

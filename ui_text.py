@@ -70,6 +70,16 @@ ZH_CN = {
     "Wid Step": "Wid 步进",
     "Top states only": "仅显示概率最高的态",
     "Allow estimates": "允许估算",
+    "Jump only": "仅跳转",
+    "Wid Step · Gate {:,} of {:,}": "Wid 步进 · 第 {:,} 个门，共 {:,} 个门",
+    "Wid Step · Stage {:,} of {:,}": "Wid 步进 · 第 {:,} 阶段，共 {:,} 阶段",
+    "No early amplitudes available. Jump only skipped full interference.":
+        "未获得提前振幅。“仅跳转”已跳过完整干涉求和。",
+    "Preview exceeds workspace": "预览超出工作区容量",
+    "Read a saved result or start the oracle and show amplitudes as soon as available.":
+        "读取已保存的结果，或启动预言机并在振幅可用时立即显示。",
+    "Address only. The oracle produced no shots or amplitudes. {}":
+        "仅有地址。预言机未生成测量结果或振幅。{}",
     "Copy jump": "复制跳转值",
     "Copy jump address · {}": "复制跳转地址 · {}",
     "Copy jump · {} · No record": "复制跳转值 · {} · 无记录",
@@ -78,6 +88,14 @@ ZH_CN = {
     "Wid Step · Amplitudes and ordered shots": "Wid 步进 · 振幅及按顺序保存的采样结果",
     "Wid Step · Early amplitudes · Oracle running": "Wid 步进 · 提前读取的振幅 · 预言机运行中",
     "Wid Step · Top states only": "Wid 步进 · 仅显示概率最高的态",
+    "Copy Wid overlap": "复制 Wid 重叠振幅",
+    "Wid Step · Overlap only · |0⟩ on measured wires, |+⟩ on the rest · No bitstring ranking":
+        "Wid 步进 · 仅显示重叠振幅 · 已测量位取 |0⟩，其余位取 |+⟩ · 无比特串排名",
+    "{:,} qubits · One overlap · {:.1f} ms": "{:,} 个量子比特 · 一个重叠振幅 · {:.1f} 毫秒",
+    "Product state": "直积态",
+    "Overlap": "重叠振幅",
+    "|Overlap|": "重叠振幅的模",
+    "|Overlap|²": "重叠振幅模方",
     "Wid Step · Full interference · Gate {:,} of {:,}":
         "Wid 步进 · 完整干涉求和 · 第 {:,} 个门，共 {:,} 个门",
     "Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time":
@@ -92,6 +110,7 @@ ZH_CN = {
     "Copied Wid register as hexadecimal": "已将 Wid 寄存器复制为十六进制数",
     "Reading Wid register…": "正在读取 Wid 寄存器…",
     "Jump read · {:,} qubits · {:,} bits": "已读取跳转地址 · {:,} 量子比特 · {:,} 位",
+    "Jump read · {:,} bits": "已读取跳转地址 · {:,} 位",
     "No shots or amplitudes stored yet. The oracle is running in the background.":
         "尚未存储测量结果或振幅。预言机正在后台运行。",
     "Wid Step · Approximate · Samples ranked by estimated probability":

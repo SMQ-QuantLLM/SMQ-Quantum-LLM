@@ -726,6 +726,8 @@ class ReadoutChart(W.QAbstractScrollArea):
             legend = [("⟨X⟩", MINT), ("⟨Y⟩", BLUE), ("⟨Z⟩", LILAC), ("⟨ZZ⟩", GOLD)]
         elif self.result.get("magnitude_estimates"):
             legend = [("Est. |ψ|", MINT)] if mode == 0 else [("Est. P", MINT), ("Sampled", BLUE)]
+        elif self.result.get("wid_overlap"):
+            legend = [("|Overlap|", MINT)] if mode == 0 else [("|Overlap|²", LILAC)]
         elif exact_only:
             projected = self.result.get("wid_projected")
             legend = [("Est. |ψ|" if projected else "Exact |ψ|", MINT)] if mode == 0 else [

@@ -25,7 +25,7 @@ from .gui import (
     format_phase_pi,
 )
 from .model import count_params
-from .qasm import circuit_from_qasm
+from .qasm import QASMExpansionError, circuit_from_qasm
 from .studio_views import (
     BLUE,
     DIM,
@@ -189,6 +189,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.model_revision = 0
         self.preview_running = False
         self.preview_requested = False
+        self._skip_preview = False
         self.preview_timer = QTimer(self, singleShot=True, interval=330)
         self.preview_timer.timeout.connect(self._preview)
         self.ui = UiLanguage()
@@ -444,6 +445,11 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.compare.setToolTip(self.compare_tip)
         bottom.addWidget(self.settings_info)
         box.addLayout(bottom)
+        self.wid_jump_only = Switch("Jump only")
+        self.wid_jump_only.setToolTip("Read a saved result or start the oracle and show amplitudes as soon as available.")
+        self.wid_jump_only.toggled.connect(lambda: self._sampling_changed(self.sampling.currentIndex()))
+        self.wid_jump_only.hide()
+        box.addWidget(self.wid_jump_only)
         self.wid_early = button("Copy jump", "copy", self._copy_wid_jump)
         self.wid_early.hide()
         box.addWidget(self.wid_early)
@@ -479,6 +485,10 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.wid_early.setVisible(wid and self._wid_early is not None)
         self.wid_top.setVisible(wid)
         self.wid_estimates.setVisible(wid)
+        self.wid_jump_only.setVisible(wid)
+        if self._skip_preview != (wid and self.wid_jump_only.isChecked()):
+            self._skip_preview = wid and self.wid_jump_only.isChecked()
+            self.preview_timer.start()
         for field in (self.fields[0], self.fields[3]):
             field.setEnabled(not self.busy)
         self.wid_copy.setEnabled(self._wid_value is not None and not self.busy)
@@ -829,13 +839,16 @@ class Studio(W.QMainWindow, _StudioJobs):
         if self.preview_running:
             return
         text = self.editor.toPlainText()
-        if text.lstrip().startswith(("0x", "0X")):
+        saved = text.lstrip().startswith(("0x", "0X"))
+        if saved or (self._skip_preview and not self.preview_requested):
             self.preview_requested = False
-            self.ui.bind(self.syntax.setText, "Wid register · Hexadecimal")
-            self.ui.bind(self.syntax.setToolTip, "Read this integer with Wid Step.")
+            hint = ("Read this integer with Wid Step." if saved else
+                    "Read a saved result or start the oracle and show amplitudes as soon as available.")
+            self.ui.bind(self.syntax.setText, "Wid register · Hexadecimal" if saved else "Jump only")
+            self.ui.bind(self.syntax.setToolTip, hint)
             self.ui.bind(self.circuit_stats.setText, "")
             self.ui.bind(self.circuit_stats.setToolTip, "")
-            self.diagram.display(0, [], "Read this integer with Wid Step.")
+            self.diagram.display(0, [], hint)
             return
         self.preview_running = True
         revision = self.revision
@@ -847,6 +860,8 @@ class Studio(W.QMainWindow, _StudioJobs):
                 ops = list(islice(qc.instructions, 256))
                 data = (qc.qasm_version, n, qc.primitive_count, len(qc.gate_definitions), ops)
                 events.put(("preview", (revision, data, None)))
+            except QASMExpansionError as exc:
+                events.put(("preview", (revision, None, QASMExpansionError(str(exc)))))
             # Always release the pending preview, even if lazy expansion fails.
             except Exception as exc:  # noqa: BLE001
                 events.put(("preview", (revision, None, str(exc))))
@@ -855,12 +870,21 @@ class Studio(W.QMainWindow, _StudioJobs):
 
     def _preview_ready(self, revision, data, error):
         self.preview_running = False
-        if revision != self.revision:
+        if revision != self.revision or (self._skip_preview and not self.preview_requested):
             if not self.preview_timer.isActive():
                 self._preview()
             return
         requested = self.preview_requested
         self.preview_requested = False
+        if isinstance(error, QASMExpansionError):
+            self.ui.bind(self.syntax.setText, "Preview exceeds workspace")
+            self.ui.bind(self.syntax.setToolTip, str(error))
+            self.syntax.setStyleSheet(f"color:{GOLD}")
+            self.circuit_stats.clear()
+            self.diagram.display(0, [], "Preview exceeds workspace")
+            if requested:
+                W.QMessageBox.warning(self, self.ui("OpenQASM validation"), str(error))
+            return
         if error is not None:
             empty = not self.editor.toPlainText().strip()
             self.ui.bind(self.syntax.setText, "OpenQASM 2 / 3" if empty else "Check circuit syntax")
@@ -1073,6 +1097,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.one_shot.isChecked(),
             self.wid_top.isChecked(),
             self.wid_estimates.isChecked(),
+            self.wid_jump_only.isChecked(),
             *(x.text() for x in self.fields),
         )
 
@@ -1081,6 +1106,8 @@ class Studio(W.QMainWindow, _StudioJobs):
             changed = self._snapshot() != self.last_revision
             label = (Message("{:,} ranked states", len(self.last["exact_amp_map"]))
                      if self.last.get("top_only") else Message("{:,} shots", self.last["shots"]))
+            if self.last.get("wid_overlap"):
+                label = "Overlap"
             self.ui.bind(self.run_label.setText, "Previous run" if changed else label)
             self.run_label.setStyleSheet(f"color:{GOLD if changed else SUB}")
             self.ui.bind(self.run_label.setToolTip,
@@ -1106,6 +1133,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.one_shot,
             self.wid_top,
             self.wid_estimates,
+            self.wid_jump_only,
             *self.fields,
         ):
             widget.setEnabled(not kind)
@@ -1140,7 +1168,8 @@ class Studio(W.QMainWindow, _StudioJobs):
         if order == "wid" and text.lstrip().startswith(("0x", "0X")):
             self.running_revision = self._snapshot()
             self._busy("running", "Reading Wid register…")
-            self._start_execution(text, None, None, None, None, None, None, False, triple_moments=order)
+            self._start_execution(text, None, None, None, None, None, None, False, triple_moments=order,
+                                  wid_jump_only=self.wid_jump_only.isChecked())
             return
         values = []
         for field, cast in zip(self.fields, (int, int, float, int)):
@@ -1178,6 +1207,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             one_shot=not wid and self.one_shot.isChecked(),
             wid_top_only=wid and self.wid_top.isChecked(),
             wid_estimates=wid and self.wid_estimates.isChecked(),
+            wid_jump_only=wid and self.wid_jump_only.isChecked(),
         )
 
     def _progress(self, payload, sampling=False):
@@ -1377,6 +1407,8 @@ class Studio(W.QMainWindow, _StudioJobs):
             self._status("Complex sum in progress", BLUE)
         elif res.get("amplitude_stopped"):
             self._status("Complex sum stopped", GOLD)
+        elif res.get("wid_overlap"):
+            self._status(Message("{:,} qubits · One overlap · {:.1f} ms", res["n"], ms))
         elif res.get("top_only"):
             self._status(Message("{:,} qubits · {:,} ranked states · {:.1f} ms", res["n"], len(rows), ms))
         elif res.get("triple_moments") == "wid":
@@ -1394,6 +1426,8 @@ class Studio(W.QMainWindow, _StudioJobs):
             labels.update(llm_mag="Est. |ψ|", llm_prob="Est. P")
         if self.last and self.last.get("wid_projected"):
             labels.update(self._projected_titles)
+        if self.last and self.last.get("wid_overlap"):
+            labels.update(self._overlap_titles)
         titles = [self.ui(labels.get(key, title)) for key, title, _ in COLUMNS]
         self.table.setHorizontalHeaderLabels(titles)
         hint = self.ui("Double-click for state details")
@@ -1468,10 +1502,11 @@ class Studio(W.QMainWindow, _StudioJobs):
         bits = self.table.item(index, 0).data(Qt.UserRole + 1)
         r = self._rows[bits]
         dialog = W.QDialog(self)
-        dialog.setWindowTitle(self.ui("Basis state"))
+        title = "Product state" if self.last.get("wid_overlap") else "Basis state"
+        dialog.setWindowTitle(self.ui(title))
         dialog.setMinimumWidth(455)
         box = layout(dialog, vertical=True, pad=(20, 18, 20, 18), gap=10)
-        box.addWidget(label("Basis state", "heading"))
+        box.addWidget(label(title, "heading"))
         value = W.QLineEdit(bits)
         value.setReadOnly(True)
         value.setCursorPosition(0)
@@ -1479,6 +1514,8 @@ class Studio(W.QMainWindow, _StudioJobs):
         for key, name, _ in COLUMNS[1:]:
             if self.last.get("wid_projected"):
                 name = self._projected_titles.get(key, name)
+            if self.last.get("wid_overlap"):
+                name = self._overlap_titles.get(key, name)
             v = r[key]
             if v is None:
                 continue

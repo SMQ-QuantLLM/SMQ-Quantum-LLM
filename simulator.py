@@ -574,22 +574,31 @@ class LLMQuantumSimulator:
 
     @staticmethod
     def wid_step(register: int, *, on_raw=None, on_jump=None, on_address=None, on_preview=None,
-                 progress=None, allow_estimates=False):
+                 progress=None, allow_estimates=False, evaluate=True, saved=None, jump_only=False):
         """Publish on_address(position) from the clock thread while the oracle runs.
 
-        With allow_estimates, on_preview(value, ranking) can publish an independently
-        readable amplitude ranking while the oracle works. The ranking may include
+        Set evaluate=False for a synchronous integer-only read. Saved records
+        decode as usual. Requests read a matching WidSnapshot passed as saved,
+        or return (address, None) without launching work.
+
+        With jump_only=True the oracle can read packed digits or bounded groups
+        without invoking the full interference solver or dense row storage.
+        If no readout is available this returns (address, None).
+
+        With jump_only or allow_estimates, on_preview(value, ranking) requests a
+        ranking while the oracle works. The ranking may include
         states absent from the seeded shots. on_jump(value, result) publishes a replayable integer including
         seeded, ordered shots for archive requests. Wide circuits can use bounded
         sampling and mark approximations in result.projected. When result.probable_half
         is true, the shots are conditioned on the estimated upper half of basis
         probabilities. Amplitudes retain their original scale. With estimates
         disabled on_jump receives the clock address and None.
-        The return value is the completed record. Replay never invokes the clock.
+        Evaluation returns the completed record. Replay never invokes the clock.
         """
         from .wid_register import read_position
         return read_position(register, on_raw=on_raw, on_jump=on_jump, on_address=on_address,
-                             on_preview=on_preview, progress=progress, allow_estimates=allow_estimates)
+                             on_preview=on_preview, progress=progress, allow_estimates=allow_estimates,
+                             evaluate=evaluate, saved=saved, jump_only=jump_only)
 
     @staticmethod
     def execute_wid(register: int, *, workspace_mib=None, progress_cb=None, sample_progress_cb=None,
