@@ -29,7 +29,7 @@ _FUNCTIONS = {"sin": math.sin, "cos": math.cos, "tan": math.tan, "sqrt": math.sq
 _INVERSE = {"s": "sdg", "t": "tdg", "sx": "sxdg"}
 _INVERSE.update({v: k for k, v in _INVERSE.items()})
 _CONTROL = {"x": "cx", "y": "cy", "z": "cz", "h": "ch", "p": "cp", "rx": "crx",
-            "ry": "cry", "rz": "crz", "cx": "ccx", "swap": "cswap", "gphase": "p"}
+            "ry": "cry", "rz": "crz", "cx": "ccx", "swap": "cswap", "gphase": "p", "u": "cu"}
 
 
 def _error(node, message):
@@ -53,8 +53,8 @@ def _inverse(name, args):
         return name, args
     if name in {"p", "rx", "ry", "rz", "cp", "crx", "cry", "crz", "rxx", "ryy", "rzz", "gphase"}:
         return name, (_negative(args[0]),)
-    if name == "u":
-        return name, tuple(_negative(args[i]) for i in (0, 2, 1))
+    if name in ("u", "cu"):
+        return name, tuple(_negative(args[i]) for i in ((0, 2, 1) if name == "u" else (0, 2, 1, 3)))
     raise ValueError(f"unsupported inverse of {name!r}")
 
 
@@ -163,6 +163,10 @@ class _Compiler:
                 _error(node, f"invalid arguments or unsupported modifier for gate {name!r}")
         elif name == "gphase":
             arity = 0
+        elif name == "cu":
+            if len(args) != 4:
+                _error(node, "cu expects four angles")
+            arity = 2
         else:
             name = {"phase": "p", "cphase": "cp", "U": "u", "CX": "cx"}.get(name, name)
             canonical, _ = _qasm_gate(name, [0.] * len(args))
@@ -193,6 +197,8 @@ class _Compiler:
                 name = "p"
             if name not in _CONTROL:
                 _error(node, f"unsupported controlled gate {name!r}")
+            if name == "u":
+                args += (0.,)
             name = _CONTROL[name]
 
         if formal is None:
@@ -214,7 +220,16 @@ class _Compiler:
             for q in negative:
                 yield "x", (), (q,)
             for _ in range(abs(repeats)):
-                if name == "gphase":
+                if name == "cu" and name not in self.registry:
+                    # U = P(phi) RY(theta) P(lambda). Its controlled global
+                    # phase becomes a relative phase on the control wire.
+                    theta, phi, lam, gamma = args
+                    if gamma:
+                        yield "p", (gamma,), (qs[0],)
+                    yield "cp", (lam,), qs
+                    yield "cry", (theta,), qs
+                    yield "cp", (phi,), qs
+                elif name == "gphase":
                     # X P(a) X P(a) = exp(ia) I on any existing wire.
                     wire = formal[0] if formal else 0
                     for g in ("p", "x", "p", "x"):
