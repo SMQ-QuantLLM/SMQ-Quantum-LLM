@@ -1749,11 +1749,19 @@ class _OracleGroup:
                           and (row_bytes >> n) >= np.dtype(dt).itemsize), None)
         pack_at = _row_threshold(n) if precision else None
         self.basis = None
+        self.phase_readout = None
         support = _kickback_support(ops, n, row_bytes, progress=progress)
         if support is not None:
             self.words, self.amplitudes = support
             self.cdf = np.cumsum(np.abs(self.amplitudes)**2)
             return
+        if ops and ops[-1][0] == "H" and any(g == "CCX" for g, _, _ in ops):
+            from .wid_phase_oracle import phase_readout
+            self.phase_readout = phase_readout(ops, n, row_bytes, WID_LEADERS, progress)
+            if self.phase_readout is not None:
+                self.words = self.phase_readout.words
+                self.amplitudes = self.phase_readout.amplitudes
+                return
         ops = _oracle_program(ops, n)
         prefix, tail = _final_rotations(ops, n)
         for idx, (name, qs, params) in enumerate((*prefix, *tail)):
@@ -1839,6 +1847,8 @@ class _OracleGroup:
         self.cdf = np.cumsum(np.abs(amps)**2)
 
     def draw(self, rng, first):
+        if self.phase_readout is not None:
+            return self.phase_readout.draw(rng, first)
         if self.basis is not None:
             return self.basis.draw(rng, first)
         indices = _draw_indices(self.cdf, first)
@@ -1865,6 +1875,9 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
                 allow_estimates=allow_estimates, progress=progress)
             if isinstance(group.basis, _CoherentRows):
                 row_bytes -= group.basis.rows.nbytes
+            elif group.phase_readout is not None:
+                row_bytes = max(0, row_bytes - 256 * len(group.phase_readout.nodes)
+                                - group.words.nbytes - group.amplitudes.nbytes)
             elif group.basis is None:
                 row_bytes = max(0, row_bytes - group.words.nbytes - group.amplitudes.nbytes
                                 - group.cdf.nbytes)
