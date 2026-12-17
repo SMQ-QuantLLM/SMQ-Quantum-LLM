@@ -1108,10 +1108,8 @@ def _expand_invocation_to_arrays(
 
 def _is_qasm3(text: str) -> bool:
     """Only dispatch on the version directive, ignoring leading comments."""
-    text = text.removeprefix("\ufeff").lstrip()
-    if text.startswith("/"):
-        text = _strip_qasm_comments(text).lstrip()
-    return bool(re.match(r"OPENQASM\s+3\b", text))
+    prefix = re.match(r"\ufeff?(?:\s+|//[^\r\n]*|/\*.*?\*/)*", text, re.S)
+    return bool(re.compile(r"OPENQASM\s+3\b").match(text, prefix.end()))
 
 
 def circuit_from_qasm(text: str):

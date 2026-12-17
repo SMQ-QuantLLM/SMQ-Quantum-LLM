@@ -2389,7 +2389,7 @@ def launch_gui(checkpoint: str | None = None, qasm: str | None = None) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="SMQLLM Quantum Studio for OpenQASM 2 and 3 and amplitude analysis"
+        description="SMQLLM Quantum Studio for amplitude analysis with OpenQASM 2 or 3"
     )
     ap.add_argument("--checkpoint", default=None, help="optional path to .pt checkpoint")
     ap.add_argument("--qasm", default=None, help="optional path to .qasm or .qasm3 file")
