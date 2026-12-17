@@ -76,6 +76,10 @@ class _DirectRanking:
     register: int
 
 
+class _StreamStateTooLarge(ValueError):
+    """The live state, independent of the total number of gates, did not fit."""
+
+
 def _qasm2_width(text):
     declarations = re.findall(r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", text)
     if not declarations or any(int(size) == 0 for size in declarations):
@@ -285,10 +289,11 @@ class WidOracle:
         # The clock needs only the submitted integer, even during parsing.
         clock = start_clock() if start_clock is not None else None
         from .wid_jump import (WID_LEADERS, WidJumpUnavailable, WidWorkspaceExceeded,
-                               coupled_factors, leader_factors)
+                               _stream_window, coupled_factors, leader_factors)
 
         circuit, n, shots, seed, top, budget, draws = _program(
-            source, None, jump_only=jump_only, progress=progress)
+            source, None, jump_only=jump_only, progress=progress, direct_top=True,
+            allow_estimates=allow_estimates)
         if isinstance(circuit, _DirectRanking):
             value = circuit.register
             if publish is not None:
@@ -308,7 +313,7 @@ class WidOracle:
         # sampling completes, including when estimates are disabled.
         elif clock is not None and (allow_estimates or jump_only):
             try:
-                coupled = coupled_factors(circuit, budget // 8, source, self.input_bits,
+                coupled = coupled_factors(circuit, _stream_window(budget), source, self.input_bits,
                                           seeded=bool(shots))
             except WidWorkspaceExceeded:
                 pass  # The oracle can still evaluate independent wire groups.
@@ -337,11 +342,12 @@ class WidOracle:
             value = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
                              self.input_bits // 8, address)
         elif (local or coupled is not None or allow_estimates or (jump_only and not shots) or
-              (not shots and any(group.phase_readout is not None for _, group in factors))):
-            # A proven phase oracle already has the global leaders. Compact
-            # runs can use them even if no shot happened to hit those words.
+              (not shots and any(group.phase_readout is not None or hasattr(group.basis, "leaders")
+                                 for _, group in factors))):
+            # A phase oracle or coherent block sweep can rank unseen words.
             value = _seeded_record(factors, gates, n, shots, seed, top, draws,
-                                   self.input_bits // 8, address, packed_digits=coupled is not None)
+                                   self.input_bits // 8, address, packed_digits=coupled is not None,
+                                   jump_only=jump_only)
         else:
             value = _sample_ranked(factors, gates, n, shots, seed, top, draws,
                                    self.input_bits // 8, address)
@@ -383,7 +389,7 @@ class WidOracle:
             return clock
 
         def read_early(circuit, gates, n, top, budget, coupled):
-            from .wid_jump import WID_LEADERS, kickback_amplitudes
+            from .wid_jump import WID_LEADERS, _stream_window, kickback_amplitudes
 
             if finished.is_set():
                 return
@@ -402,7 +408,7 @@ class WidOracle:
                 record = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
                                   width // 8, address)
             else:
-                support = kickback_amplitudes(circuit, n, budget // 8, finished)
+                support = kickback_amplitudes(circuit, n, _stream_window(budget), finished)
                 if support is None:
                     return
                 bits, amps = support
@@ -437,7 +443,7 @@ class WidOracle:
                 reason = None
                 try:
                     position = next(invocation)
-                except QASMExpansionError as exc:
+                except (QASMExpansionError, _StreamStateTooLarge) as exc:
                     if not jump_only or clock is None:
                         raise
                     # The address has already been published. Keep the same
@@ -679,6 +685,97 @@ def workspace_default():
     return os.environ.get("SMQ_WID_MB", os.environ.get("SMQ_TENSOR_MB", "10240"))
 
 
+def _stream_source(qasm, workspace_mib, progress, *, lookup=False):
+    size = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
+    if size < 1:
+        raise ValueError("Wid Step workspace must be a positive number of MiB")
+    text = qasm.removeprefix("\ufeff")
+    if _is_qasm3(text):
+        from .qasm3 import needs_gate_stream
+        if needs_gate_stream(text, size):
+            direct = _direct_product(text, size, False, progress=progress, lookup=lookup)
+            if direct is None:
+                direct = _oversized_readout(text, size, progress, lookup=lookup)
+            if direct is not None:
+                n, factors = direct
+                return _DirectProduct(factors), n, (), size << 20
+    circuit, n = circuit_from_qasm(qasm, workspace_mib=size)
+    if circuit.qasm_mid_measurement:
+        raise ValueError("Wid Step requires terminal measurements")
+    return circuit, n, _take_suffix(circuit), size << 20
+
+
+def iter_shots(qasm, shots, seed, *, workspace_mib=None, progress=None):
+    """Use the exact oracle's draw order without constructing a shot archive."""
+    from .wid_jump import leader_factors
+
+    shots, seed = index(shots), index(seed)
+    if shots < 0:
+        raise ValueError("Wid shots must be nonnegative")
+    if not shots:
+        return
+    circuit, n, gates, budget = _stream_source(qasm, workspace_mib, progress)
+    factors = (circuit.factors if isinstance(circuit, _DirectProduct) else
+               leader_factors(circuit, budget=budget, seed=seed, progress=progress))
+    del circuit
+    for bits, amps in _draw_batches(factors, gates, n, seed, shots):
+        for row, amp in zip(bits, amps):
+            yield (row + 48).tobytes().decode("ascii"), amp
+
+
+@dataclass
+class _ComponentDigits:
+    """Restartable component iterator for the lazy product traversal."""
+    width: int
+    state: object
+    uniform_h = False
+
+    def items(self):
+        if hasattr(self.state, "coefficients"):
+            from .wid_jump import _bits_for_words
+            for word in range(1 << self.width):
+                amp, = self.state.coefficients(_bits_for_words([word], self.width))
+                if amp:
+                    yield word, amp
+        else:
+            entries = self.state.items() if isinstance(self.state, dict) else enumerate(self.state)
+            yield from ((word, amp) for word, amp in entries if amp)
+
+
+def iter_amplitudes(qasm, *, workspace_mib=None, progress=None):
+    """Yield nonzero full words from lazy inverse digits in component order."""
+    from .wid_jump import _bits_for_words, _digit_factors, _iter_products, _stream_window
+
+    circuit, n, gates, budget = _stream_source(qasm, workspace_mib, progress, lookup=True)
+    window = _stream_window(budget)
+    if isinstance(circuit, _DirectProduct):
+        factors = [(wires, _ComponentDigits(len(wires), state)) for wires, state in circuit.factors]
+        if not factors:
+            yield "0"*n, 1.+0j
+            return
+    else:
+        factors = _digit_factors(circuit, window, progress)
+    del circuit
+    stream = _iter_products(factors, n)
+    if not gates:
+        for word, value in stream:
+            yield format(word, f"0{n}b"), value
+        return
+
+    # Return the first word immediately. Amortize subsequent reversible gates
+    # over small batches without asking for every remaining coefficient.
+    batch = 1
+    limit = min(1024, max(1, window // (8*n + 512)))
+    while chunk := list(islice(stream, batch)):
+        words, values = zip(*chunk)
+        bits = _bits_for_words(words, n)
+        amps = amplitudes(values)
+        amps *= _apply_suffix(bits, gates, with_phase=True, extended=amps.dtype == object)
+        for row, amp in zip(bits, amps):
+            yield (row + 48).tobytes().decode("ascii"), amp
+        batch = min(limit, 2 * batch)
+
+
 def _draw_digits(readout, bits, wires, uniforms):
     """Sweep the integer against sorted draws instead of building a CDF table."""
     if readout.total is None:
@@ -724,7 +821,7 @@ def _request(register, *, with_words=False):
     return fields + (words,) if with_words else fields
 
 
-def _direct_product(text, workspace_mib, rank_only, *, lookup=False):
+def _direct_product(text, workspace_mib, rank_only, *, lookup=False, progress=None):
     """Read compact loop components or walk a chain twice from its source."""
     from .wid_jump import _OracleGroup, _WORKING_TERMS, _ROW_BYTES, WID_LEADERS, _local_unitary
     from .wid_chain import chain_readout
@@ -740,6 +837,18 @@ def _direct_product(text, workspace_mib, rank_only, *, lookup=False):
             return n, [(wires, _OracleGroup.from_state(state))
                        for wires, state in sorted(groups.items())]
         n = declared_qubits(text)
+        if not rank_only:
+            from .qasm3 import needs_gate_stream, wid_gates
+            from .wid_frame import stream_state
+            from .wid_jump import _stream_window
+
+            # The call list may be huge even when the complete state is
+            # small. Reserve space for the wire words and CDF for shots.
+            window = _stream_window(workspace_mib << 20)
+            if window >> n >= (56 if lookup else 192 + n) and needs_gate_stream(text, workspace_mib):
+                state = stream_state(n, wid_gates(text, workspace_mib), progress)
+                readout = state if lookup else _OracleGroup.from_state(state)
+                return n, [(tuple(range(n)), readout)]
         operations = partial(iter_chain_gates, text, workspace_mib)
     else:
         from .qasm import iter_flat_gates
@@ -786,9 +895,37 @@ def _coefficients(bits, factors, gates):
     return amps * phases if phases is not None else amps
 
 
+def _oversized_readout(text, size_mib, progress, *, estimates=False, lookup=False):
+    """Last chance for a static program that cannot use the list compiler."""
+    from .qasm3 import declared_qubits, oversized_program, wid_gates
+    from .wid_frame import stream_sparse
+    from .wid_jump import _OracleGroup, _stream_window
+    from .wid_leaders import streamed_paths
+
+    if not oversized_program(text, size_mib):
+        return None
+    n = declared_qubits(text)
+    operations = partial(wid_gates, text, size_mib)
+    state = stream_sparse(n, operations(), _stream_window(size_mib << 20), progress)
+    if state is not None:
+        if lookup:
+            return n, [(tuple(range(n)), Counter(state))]
+        keys = sorted(state)
+        group = _OracleGroup.from_state((1.,))
+        group._distribution(keys, n, np.array([state[k] for k in keys]))
+    elif estimates:
+        group = _OracleGroup.from_state((1.,))
+        group.projected = True
+        group.basis = streamed_paths(n, operations, progress, fallback=True)
+    else:
+        raise _StreamStateTooLarge(
+            "Wid streamed the gates but the live quantum state exceeded the workspace.")
+    return n, [(tuple(range(n)), group)]
+
+
 def _requested_record(qasm, words, source, workspace_mib, jump_only, progress):
     """Read coefficients directly, never through sampled or top-k candidates."""
-    from .wid_jump import _ROW_BYTES, _check, coupled_factors
+    from .wid_jump import _stream_window, _check, coupled_factors
 
     text = qasm.removeprefix("\ufeff")
     if _is_qasm3(text):
@@ -799,7 +936,9 @@ def _requested_record(qasm, words, source, workspace_mib, jump_only, progress):
     _bitstrings(words, n)
     budget = workspace_mib << 20
     _check(len(words) * ((n + 7)//8 + WIDE_BYTES), budget)
-    direct = _direct_product(text, workspace_mib, False, lookup=True)
+    direct = _direct_product(text, workspace_mib, False, lookup=True, progress=progress)
+    if direct is None and _is_qasm3(text):
+        direct = _oversized_readout(text, workspace_mib, progress, lookup=True)
     gates = ()
     if direct is not None:
         n, factors = direct
@@ -814,7 +953,7 @@ def _requested_record(qasm, words, source, workspace_mib, jump_only, progress):
 
         # The ranked inverse exposes random-access digits. Do not call its
         # strongest() method, which would search unrelated output words.
-        _, factors = coupled_factors(circuit, min(budget, _ROW_BYTES), source,
+        _, factors = coupled_factors(circuit, _stream_window(budget), source,
                                      (source.bit_length()+7) & ~7, ranked=True,
                                      progress=report if progress else None)
     packed, values = bytearray(), []
@@ -829,7 +968,48 @@ def _requested_record(qasm, words, source, workspace_mib, jump_only, progress):
     return _ranked_record(n, bytes(packed), amplitudes(values), requested=True)
 
 
-def _program(register, workspace_mib, *, jump_only=False, progress=None):
+def _source_top(text, size_mib, top, jump_only, progress, *, estimate=None, general=False):
+    from .wid_jump import _WORKING_TERMS, WID_LEADERS, _stream_window
+    from .wid_leaders import macro_reader, source_leaders, streamed_paths
+
+    indexed = _is_qasm3(text)
+    if indexed:
+        from .qasm3 import declared_qubits, indexed_gates, wid_gates
+        n = declared_qubits(text)
+        operations = partial(indexed_gates, text, size_mib)
+        if operations() is None:
+            if not general:
+                return None
+            operations = partial(wid_gates, text, size_mib)
+        elif general and estimate is None:
+            return None  # The indexed stream already tried exact ranking.
+    else:
+        from .qasm import gate_reader
+        text = _strip_qasm_comments(text)
+        n = _qasm2_width(text)
+        operations = gate_reader(text, macro_reader)
+    # Leave small, draw-based requests on their existing seeded path.
+    if not (jump_only or indexed or "{" in text) and n < _WORKING_TERMS.bit_length():
+        return None
+    result = source_leaders(n, operations, min(top, WID_LEADERS),
+                            _stream_window(size_mib << 20), progress,
+                            allow_ties=jump_only or indexed or "{" in text)
+    if result is None and estimate is not None and n * (1024 + n) <= (size_mib << 20):
+        population = streamed_paths(n, operations, progress)
+        if population is not None:
+            seed, draws = estimate
+            rng = np.random.default_rng(seed % (1 << 64))
+            record = _path_ranking(rng, tuple(range(n)), population, (), n, top, draws)
+            return _DirectRanking(record), n
+    if result is None:
+        return None
+    bits, values = result
+    packed = np.packbits(bits, axis=1).tobytes()
+    return _DirectRanking(_ranked_record(n, packed, values)), n
+
+
+def _program(register, workspace_mib, *, jump_only=False, progress=None, direct_top=False,
+             allow_estimates=False):
     qasm, shots, seed, top, draws, words = _request(register, with_words=True)
     size_mib = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
     if size_mib < 1:
@@ -837,13 +1017,24 @@ def _program(register, workspace_mib, *, jump_only=False, progress=None):
     if words:
         record = _requested_record(qasm, words, register, size_mib, jump_only, progress)
         return _DirectRanking(record), len(words[0]), 0, seed, top, size_mib << 20, draws
-    if jump_only:
-        text = qasm.removeprefix("\ufeff")
-        product = _direct_product(text, size_mib, not shots)
+    text = qasm.removeprefix("\ufeff")
+    compact = direct_top and not shots
+    if compact:
+        estimate = (seed, draws) if jump_only and allow_estimates else None
+        ranked = _source_top(text, size_mib, top, jump_only, progress, estimate=estimate)
+        if ranked is not None:
+            record, n = ranked
+            return record, n, 0, seed, top, size_mib << 20, draws
+    stream = False
+    if direct_top and _is_qasm3(text):
+        from .qasm3 import needs_gate_stream
+        stream = needs_gate_stream(text, size_mib)
+    if jump_only or stream or (compact and _is_qasm3(text)):
+        product = _direct_product(text, size_mib, not shots, progress=progress)
         if product is not None:
             n, factors = product
             return _DirectProduct(factors), n, shots, seed, top, size_mib << 20, draws
-        if _is_qasm3(text):
+        if jump_only and _is_qasm3(text):
             from .qasm3 import WorkOverlap, symmetric_peaks
             from .wid_jump import WID_LEADERS, _WORKING_TERMS
 
@@ -858,6 +1049,17 @@ def _program(register, workspace_mib, *, jump_only=False, progress=None):
                 if not shots or width >= _WORKING_TERMS.bit_length():
                     record = _ranked_record(n, words, coefficients)
                     return _DirectRanking(record), n, 0, seed, top, size_mib << 20, draws
+        if compact and stream:
+            ranked = _source_top(text, size_mib, top, jump_only, progress, general=True,
+                                 estimate=(seed, draws) if allow_estimates else None)
+            if ranked is not None:
+                record, n = ranked
+                return record, n, 0, seed, top, size_mib << 20, draws
+        if stream:
+            result = _oversized_readout(text, size_mib, progress, estimates=allow_estimates)
+            if result is not None:
+                n, factors = result
+                return _DirectProduct(factors), n, shots, seed, top, size_mib << 20, draws
     circuit, n = circuit_from_qasm(qasm, workspace_mib=size_mib, fold_repeats=jump_only)
     if circuit.qasm_mid_measurement:
         raise ValueError("Wid Step requires terminal measurements")
@@ -970,10 +1172,16 @@ def _sparse_products(factors, n, top):
 
 def _sparse_ranking(factors, gates, n, top):
     """Rank complete local supports or proven local leaders before readout."""
+    from .wid_jump import WID_LEADERS
+
     if any(group.projected or (group.basis is not None and
+                               not hasattr(group.basis, "leaders") and
                                getattr(group.basis, "ranked", None) is None)
            for _, group in factors):
         return None
+    for _, group in factors:
+        if hasattr(group.basis, "leaders") and not hasattr(group, "words"):
+            group.words, group.amplitudes = group.basis.leaders(min(top, WID_LEADERS))
     count = 1
     for _, group in factors:
         count *= len(group.words)
@@ -999,7 +1207,31 @@ def _sparse_ranking(factors, gates, n, top):
     return _ranked_record(n, words, values)
 
 
-def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *, packed_digits):
+def _path_ranking(rng, wires, basis, gates, n, top, draws):
+    """Keep only distinct winners of the bounded conditional path searches."""
+    from .wid_jump import WID_LEADERS
+
+    limit = min(top, WID_LEADERS)
+    batch = _draw_batch(n)
+    candidates = {}
+    for start in range(0, draws, batch):
+        uniforms = rng.random(min(batch, max(256, draws-start)))
+        for local, amps in basis.candidate_blocks(rng, uniforms, limit):
+            bits = np.zeros((len(local), n), np.uint8)
+            bits[:, wires] = local
+            if gates:
+                amps *= _apply_suffix(bits, gates, with_phase=True, extended=amps.dtype == object)
+            for row, amp in zip(np.packbits(bits, axis=1), amps):
+                candidates[int.from_bytes(row, "big")] = amp
+            if len(candidates) > limit:
+                ranked = sorted(candidates, key=lambda w: abs(candidates[w]), reverse=True)
+                candidates = {word: candidates[word] for word in ranked[:limit]}
+    words, values = _rank_outputs(candidates, n, limit)
+    return _ranked_record(n, words, values, projected=True)
+
+
+def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *, packed_digits,
+                   jump_only=False):
     """Reconstruct the oracle record from packed digits or bounded group distributions."""
     from .wid_jump import _bits_for_words, _draw_indices, _PathPopulation
 
@@ -1021,6 +1253,9 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
     rng = np.random.default_rng(seed % (1 << 64))
     projected = not packed_digits and any(group.projected for _, group in factors)
     probable_half = projected and any(isinstance(group.basis, _PathPopulation) for _, group in factors)
+    if jump_only and not shots and probable_half and len(factors) == 1:
+        wires, group = factors[0]
+        return _path_ranking(rng, wires, group.basis, gates, n, top, draws)
     cutoff = None
     archive = bytearray()
     candidates = {}
@@ -1078,13 +1313,9 @@ def _draw_batch(n, packed_digits=False):
     return min(65536 if packed_digits else 4096, max(1, (1 << 22) // max(n, 1)))
 
 
-def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *, reference=False):
-    """Draw from the joint output distribution, then rank complete bitstrings."""
-
+def _draw_batches(factors, gates, n, seed, draws, *, reference=False):
+    """Generate joint draws in bounded batches, applying the full output suffix."""
     rng = np.random.default_rng(seed % (1 << 64))
-    projected = not reference and any(group.projected for _, group in factors)
-    archive = bytearray()
-    candidates = {}
     batch = _draw_batch(n)
     for start in range(0, draws, batch):
         rows = min(batch, draws - start)
@@ -1105,6 +1336,15 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
         amps = product.result()
         if gates:
             amps *= _apply_suffix(bits, gates, with_phase=True, extended=amps.dtype == object)
+        yield bits, amps
+
+
+def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *, reference=False):
+    """Draw from the joint output distribution, then rank complete bitstrings."""
+    projected = not reference and any(group.projected for _, group in factors)
+    archive = bytearray()
+    candidates = {}
+    for bits, amps in _draw_batches(factors, gates, n, seed, draws, reference=reference):
         packed = np.packbits(bits, axis=1)
         if shots:
             archive.extend(packed.tobytes())

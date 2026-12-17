@@ -1,11 +1,35 @@
 """Full complex Wid readout, including groups wider than the row cache."""
 
+from heapq import nlargest
 from itertools import groupby
+from math import fsum
 
 import numpy as np
 
-from .wid_jump import _bits_for_words, _draw_indices, _matrix, _mix_rows, _positions
+from .wid_jump import _bits_for_words, _draw_indices, _matrix, _mix_rows, _positions, _stream_window
 from .wid_precision import Product
+
+
+def _block_leaders(blocks, limit):
+    """Rank disjoint (first word, amplitudes) blocks after coherent summation."""
+    best = []
+
+    def masses():
+        for offset, values in blocks:
+            mag = np.abs(values)
+            keep = min(limit, len(values))
+            indices = np.argpartition(mag, -keep)[-keep:]
+            for i in indices:
+                if mag[i]:
+                    best.append((mag[i], offset + int(i), values[i]))
+            best[:] = nlargest(limit, best)
+            yield np.einsum('i,i->', mag, mag)
+            del values, mag, indices
+
+    norm = fsum(masses())
+    if not np.isclose(norm, 1., rtol=1e-9, atol=0):
+        raise FloatingPointError(f"Wid interference sum has probability {norm}")
+    return [word for _, word, _ in best], np.array([z for _, _, z in best])
 
 
 def _parallel_cz(ops):
@@ -29,19 +53,19 @@ def _parallel_cz(ops):
             yield from layer
 
 
-def _schedule(n, ops, capacity):
+def _schedule(n, ops, capacity, *, remap=True):
     """Choose finished outputs by the size of their outstanding input cones."""
-    cones, support = [0] * n, [1 << q for q in range(n)]
-    for i, (_, qs, _) in enumerate(ops):
-        gates, wires = 1 << i, 0
+    support = [1 << q for q in range(n)]
+    for _, qs, _ in ops:
+        wires = 0
         for q in qs:
-            gates |= cones[q]
             wires |= support[q]
         for q in qs:
-            cones[q], support[q] = gates, wires
+            support[q] = wires
 
-    seen = done = retired = 0
+    seen = retired = 0
     active, stages = [], []
+    indices, needed = [], [None] * n
     pending = list(range(n))
     while pending:
         q = min(pending, key=lambda q: (support[q] & ~seen).bit_count())
@@ -52,25 +76,28 @@ def _schedule(n, ops, capacity):
             return None
         # Finish every output whose inputs are already live. In a dense
         # circuit this shares one complete calculation across all draws.
-        added = 0
-        for w in active:
-            if not support[w] & ~seen:
-                added |= cones[w]
-        added &= ~done
-        done |= added
         index = {wire: j for j, wire in enumerate(active)}
-        gates = []
-        for i in _positions(added):
-            name, qs, params = ops[i]
-            gates.append((name, tuple(index[w] for w in qs), params))
-        # A wire is final only after its entire ordered gate history ran.
-        ready = [w for w in active if not cones[w] & ~done]
+        if remap:
+            indices.append(index)
+        ready = [w for w in active if not support[w] & ~seen]
+        for w in ready:
+            needed[w] = len(stages)
         retired |= sum(1 << w for w in ready)
         pending = [w for w in pending if not (retired >> w) & 1]
         live = [w for w in active if not (retired >> w) & 1]
         axes = (0, *(index[w] + 1 for w in ready + live))
-        stages.append((len(new), gates, ready, axes))
+        stages.append((len(new), [], ready, axes))
         active = live
+    # Walk the gates backward once. A gate belongs to the earliest stage
+    # that consumes any of its outputs. No gate-history bitset per wire.
+    for name, qs, params in reversed(ops):
+        stage = min(needed[q] for q in qs)
+        wires = tuple(indices[stage][q] for q in qs) if remap else qs
+        stages[stage][1].append((name, wires, params))
+        for q in qs:
+            needed[q] = stage
+    for _, gates, _, _ in stages:
+        gates.reverse()
     return stages
 
 
@@ -140,7 +167,7 @@ class _ActiveRows:
         return bits, values
 
 
-def _sliced_gate(op, fixed, local):
+def _sliced_gate(op, fixed, local, untouched=0):
     """Split a gate by its external output and input bits, retaining both signs."""
     name, qs, params = op
     cols, a, b = _matrix(name, params, len(qs))
@@ -160,6 +187,8 @@ def _sliced_gate(op, fixed, local):
     dim = 1 << len(active)
     for src, transitions in enumerate(cols):
         x, c = parts(src)
+        if x & untouched:
+            continue  # These external wires still have their initial zero bits.
         for dst, r, i in transitions:
             y, d = parts(dst)
             block = blocks.setdefault(y, {}).setdefault(x, np.zeros((dim, dim), complex))
@@ -189,12 +218,15 @@ class _StreamedRows:
         local = {q: i for i, q in enumerate(low)}
         self.order = high + low
         self.crossings, self.runs = [], [[]]
+        untouched = (1 << len(high)) - 1
         for op in ops:
             g, qs, p = op
             if all(q in local for q in qs):
                 self.runs[-1].append((g, tuple(local[q] for q in qs), p))
             else:
-                self.crossings.append(_sliced_gate(op, fixed, local))
+                crossing = _sliced_gate(op, fixed, local, untouched)
+                untouched &= ~crossing[0]
+                self.crossings.append(crossing)
                 self.runs.append([])
 
     def _histories(self, word):
@@ -221,37 +253,47 @@ class _StreamedRows:
     def _block(self, word):
         width = self.width
         total = np.zeros(1 << width, complex)
+        table = np.empty((2,) * width, complex)
         for h, (path, weight) in enumerate(self._histories(word)):
             if self.progress:
                 self.progress("blocks", word, self.n-width, h, 0)
-            table = np.zeros((2,) * width, complex)
+            table.fill(0)
             table.flat[0] = weight
             for i, matrix in enumerate(path):
                 if self.progress and i % 32 == 0:
                     self.progress("blocks", word, self.n-width, h, 0)
-                _mix_rows(table[None], self.runs[i], width)
+                _mix_rows(table[None], self.runs[i], width, self.progress)
                 axes = self.crossings[i][1]
                 if axes:
                     front = np.moveaxis(table, axes, range(len(axes)))
                     front[:] = (matrix @ front.reshape(len(matrix), -1)).reshape(front.shape)
-            _mix_rows(table[None], self.runs[-1], width)
+            _mix_rows(table[None], self.runs[-1], width, self.progress)
             total += table.ravel()
         return total
+
+    def _blocks(self):
+        width = self.n - self.width
+        for word in range(1 << width):
+            if self.progress:
+                self.progress("blocks", word, width, 0, 0)
+            yield word, self._block(word)
+
+    def leaders(self, limit):
+        """Merge exact block leaders after all histories in each block interfere."""
+        blocks = ((word << self.width, values) for word, values in self._blocks())
+        words, amps = _block_leaders(blocks, limit)
+        return _bits_for_words(words, self.n)[:, np.argsort(self.order)], amps
 
     def draw(self, rng, first):
         order = first.argsort()
         draws = first[order]
         bits = np.empty((len(first), self.n), np.uint8)
         amps = np.empty(len(first), complex)
-        width = self.n - self.width
         offset = error = 0.
         start = 0
         # Unitary input gives total probability one. Sweep sorted thresholds
         # once, checking the norm separately from the ranking and shot count.
-        for word in range(1 << width):
-            if self.progress:
-                self.progress("blocks", word, width, 0, 0)
-            values = self._block(word)
+        for word, values in self._blocks():
             mass = np.abs(values)**2
             weight = mass.sum() - error
             stop = offset + weight
@@ -264,6 +306,7 @@ class _StreamedRows:
                     [(word << self.width) | int(k) for k in idx], self.n)
                 amps[rows] = values[idx]
             start, offset = end, stop
+            del values, mass
         if not np.isclose(offset, 1., rtol=1e-9, atol=0) or start != len(first):
             raise FloatingPointError(f"Wid interference sum has probability {offset}")
         return bits, amps
@@ -274,7 +317,7 @@ def full_readout(n, ops, budget, progress):
     ops = list(_parallel_cz(ops))
     # Reserve scratch for the gate kernel, CDFs and conditioning. Batch
     # large populations independently of the total number of shots.
-    available = max(16, budget // 8)
+    available = _stream_window(budget)
     capacity = min(62, (available // 16).bit_length() - 1)
     stages = _schedule(n, ops, capacity)
     if stages is not None:

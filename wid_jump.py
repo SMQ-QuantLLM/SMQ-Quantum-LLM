@@ -15,12 +15,13 @@ from functools import lru_cache
 from heapq import merge, nsmallest
 from itertools import combinations, groupby, islice
 from math import comb, factorial, gcd, prod
+import os
 
 import numpy as np
 
 from .gates import gate_1q, gate_2q
 from .qasm import _expand_invocation, _primitive_leaf_cost, _qasm_gate
-from .wid_precision import SCALE_BITS, Product, ratio, uniform_scale, wide
+from .wid_precision import PROMOTE, SCALE_BITS, Product, ratio, uniform_scale, wide
 
 try:
     from gmpy2 import invert, mpz
@@ -37,6 +38,16 @@ class WidWorkspaceExceeded(ValueError):
 
 class WidJumpUnavailable(Exception):
     """The remaining group needs an evaluation excluded by Jump only."""
+
+
+def _stream_window(budget):
+    """Bytes for one coherent buffer, allowing room for the gate and CDF scratch."""
+    available = max(16, budget // 8)
+    # The optional target affects a single buffer, never the stream length.
+    mib = int(os.environ.get("SMQ_WID_STREAM_MB", "0"))
+    if mib < 0:
+        raise ValueError("SMQ_WID_STREAM_MB must be nonnegative")
+    return min(mib << 20, available) if mib else available
 
 
 def _check(need, budget):
@@ -66,7 +77,7 @@ def _matrix(name, params, arity):
         perm = (0, 1, 2, 3, 4, 5, 7, 6) if name == "CCX" else (0, 1, 2, 3, 4, 6, 5, 7)
         return [[(q, 1, 0)] for q in perm], 1, 1
     size = 1 << arity
-    u = (gate_1q if arity == 1 else gate_2q)(name, params).reshape(size, size).numpy()
+    u = _local_unitary(name, params, size)
     entries = []
     scale = 1
     for dest, src in zip(*np.nonzero(u)):
@@ -142,7 +153,10 @@ def _sections(ops, n, budget):
                     collision = True
                 seen.add(key)
         if collision:
-            section.boundary = tuple(_positions(unknown & live))
+            # A streamed digit follows the predecessor masks directly. Only
+            # the packed inverse needs a list of wires at every boundary.
+            if budget is not None:
+                section.boundary = tuple(_positions(unknown & live))
             section.finished = unknown & ~live & ~retired
             retired |= section.finished
             section = _Section(section.boundary, fixed, [], bound=1 << len(section.boundary))
@@ -580,6 +594,17 @@ class _DigitReadout(_Readout):
     """
 
     def __init__(self, ops, n, budget, progress):
+        if n > 1:
+            from .wid_interference import _schedule
+
+            # Close each output as soon as its inputs are available. During
+            # backward lookup the alternatives on a newly opened wire can then
+            # rejoin at its known input before the next output branches. Keep
+            # the original wire numbers and the gate order on every wire.
+            stages = _schedule(n, ops, n, remap=False)
+            if len(stages) > 1:
+                ops = [op for _, gates, _, _ in stages for op in gates]
+            del stages
         sections, num, den, fixed, outputs, _ = _sections(ops, n, None)
         self.layout = _Layout([], num, den, 0, 0, 0, outputs, fixed, 0, _uniform_h(ops))
         self.steps = [gate for section in sections for gate in section.gates]
@@ -651,9 +676,19 @@ class _DigitReadout(_Readout):
             self.used = 0
 
 
-def _digit_factors(circuit, budget, progress):
-    groups = _groups(circuit, None, None, ranked=True)
-    return [(wires, _DigitReadout(ops, len(wires), budget, progress)) for wires, ops in groups]
+def _digit_factors(circuit, budget, progress, *, ranked=True):
+    """Share one cache allowance among distinct programs, including repeated banks."""
+    groups = _groups(circuit, None, None, ranked=ranked)
+    programs = {}
+    factors = []
+    for wires, ops in groups:
+        key = tuple(ops)
+        if key not in programs:
+            programs[key] = _DigitReadout(ops, len(wires), 0, progress)
+        factors.append((wires, programs[key]))
+    for digits in programs.values():
+        digits.budget = budget // len(programs)
+    return factors
 
 
 def _ranked_inverse(circuit, budget, source, clock_bits, progress):
@@ -816,14 +851,39 @@ def coupled_factors(circuit, budget, source, clock_bits, *, ranked=False, progre
     return address, read(value)
 
 
+def _iter_products(factors, n):
+    """Walk the Cartesian product without pooling the input iterators."""
+    positions = [tuple(n - q - 1 for q in reversed(wires)) for wires, _ in factors]
+    uniform = [n >= 2 * SCALE_BITS and digits.uniform_h for _, digits in factors]
+    scale = uniform_scale(sum(uniform)) if any(uniform) else 1.
+    # A stack also works for more independent groups than the recursion limit.
+    stack = [(0, 1.+0j, factors[0][1].items())]
+    while stack:
+        depth = len(stack) - 1
+        prefix, product, items = stack[-1]
+        entry = next(items, None)
+        if entry is None:
+            stack.pop()
+            continue
+        word, value = entry
+        word = prefix | _scatter(word, positions[depth])
+        if not uniform[depth]:
+            if abs(product) < PROMOTE or abs(value) < PROMOTE:
+                product = wide.mpc(product)
+            product *= value
+        if len(stack) == len(factors):
+            yield word, product * scale
+        else:
+            stack.append((word, product, factors[depth+1][1].items()))
+
+
 def jump_amplitudes(circuit, n, budget, progress_cb=None, gate_cb=None):
     """Explicit full dictionary for callers that request all populated words."""
-    values = {0: 1.+0j}
-    for wires, amplitudes in jump_factors(circuit, budget, progress_cb, gate_cb):
-        expanded = {sum(((word >> i) & 1) << (n - q - 1) for i, q in enumerate(reversed(wires))): amp
-                    for word, amp in amplitudes.items()}
-        _check(len(values) * len(expanded) * (128 + (n + 7) // 8), budget)
-        values = {a | b: v * z for a, v in values.items() for b, z in expanded.items()}
+    factors = jump_factors(circuit, budget, progress_cb, gate_cb)
+    values = {}
+    for word, value in _iter_products(factors, n):
+        _check((len(values) + 1) * (128 + (n + 7) // 8), budget)
+        values[word] = value
     return values
 
 
@@ -1031,6 +1091,22 @@ class _CoherentRows:
         self.cdf = np.cumsum(np.einsum('ij,ij->i', r, r, dtype=float)
                              + np.einsum('ij,ij->i', i, i, dtype=float))
 
+    def leaders(self, limit):
+        """Finish every row in bounded batches without disturbing the shot cache."""
+        from .wid_interference import _block_leaders
+
+        def blocks():
+            stride = 65536 >> self.low
+            for start in range(0, len(self.rows), stride):
+                rows = self.rows[start:start+stride]
+                if self.deferred:
+                    rows = rows.copy()
+                    _mix_rows(rows.reshape((-1,) + (2,)*self.low), self.deferred, self.n)
+                yield start << self.low, rows.ravel()
+
+        words, amps = _block_leaders(blocks(), limit)
+        return _bits_for_words(words, self.n), amps
+
     def draw(self, rng, first):
         thresholds = np.minimum(first * self.cdf[-1], np.nextafter(self.cdf[-1], 0.))
         rows = np.searchsorted(self.cdf, thresholds, side="right")
@@ -1176,7 +1252,7 @@ class _PathPopulation:
         return (np.unpackbits(unique[nonzero], axis=1, count=self.n),
                 coeff[nonzero] / norm, transfer)
 
-    def draw(self, rng, first):
+    def _proposals(self, rng, first, *, distinct=False):
         # Use one coherent estimate across output batches. A final short
         # batch must not change a word's amplitude or produce a spurious peak.
         if self.population is None:
@@ -1216,12 +1292,57 @@ class _PathPopulation:
                 bits[:, [location[q] for q in targets]] = (
                     indices[:, None] >> np.arange(len(targets) - 1, -1, -1)) & 1
                 correction.multiply(np.sqrt(mass[indices] * len(mass)))
+        if distinct:
+            # Repeated prefixes have identical conditional vectors. Keep
+            # multiplicities only for the separate Born sampling path.
+            unique = (np.unique(np.packbits(bits, axis=1), axis=0, return_index=True)[1]
+                      if len(prefix) else np.array([0]))
+            bits = bits[unique]
         conditional, scale, ratios = _condition_paths(
             paths, coeff, transfer[prefix], bits, codes, 1 << k)
         if self.marginals:
             # Both the proposal and the target changed by p(s)/2^-|s|.
             # Their ratio is unchanged. Amplitudes get its positive square root.
-            scale = scale * correction.result()
+            factors = correction.result()
+            scale = scale * (factors[unique] if distinct else factors)
+        return prefix, last, bits, gates, conditional, scale, ratios
+
+    @staticmethod
+    def _rotate_columns(rows, gates):
+        for i, u in enumerate(gates):
+            view = rows.reshape(-1, 2, 1 << (len(gates) - 1 - i))
+            a, b = view[:, 0], view[:, 1]
+            zero = u[0, 0]*a + u[0, 1]*b
+            b[:] = u[1, 0]*a + u[1, 1]*b
+            a[:] = zero
+
+    def candidate_blocks(self, rng, first, limit):
+        """Rank every completion of the sampled prefixes, within this path estimate."""
+        prefix, last, bits, gates, conditional, scale, _ = self._proposals(
+            rng, first, distinct=True)
+        for start in range(0, len(bits), 128):
+            rows = conditional[start:start+128]
+            self._rotate_columns(rows, gates)
+            factors = scale[start:start+len(rows)]
+            # Compare rows on the same scale, also for very wide registers.
+            if factors.dtype == object:
+                peak = max(factors)
+                if not peak:
+                    continue
+                factors = np.array([float(x / peak) for x in factors])
+            mag = (np.abs(rows) * factors[:, None]).ravel()
+            keep = min(limit, len(mag))
+            idx = np.argpartition(mag, -keep)[-keep:]
+            r, c = np.divmod(idx[mag[idx] > 0], rows.shape[1])
+            if not len(r):
+                continue
+            result = np.empty((len(r), self.n), np.uint8)
+            result[:, prefix] = bits[start+r]
+            result[:, last] = (c[:, None] >> np.arange(len(last)-1, -1, -1)) & 1
+            yield result, rows[r, c] * scale[start+r]
+
+    def draw(self, rng, first):
+        prefix, last, bits, gates, conditional, scale, ratios = self._proposals(rng, first)
         cumulative = np.cumsum(ratios)
         total = cumulative[-1]
         if not np.isfinite(total) or total <= 0:
@@ -1232,16 +1353,11 @@ class _PathPopulation:
         rng.shuffle(keep)
         rows = conditional[keep]
         del conditional
-        for i, u in enumerate(gates):
-            view = rows.reshape(-1, 2, 1 << (k - 1 - i))
-            a, b = view[:, 0], view[:, 1]
-            zero = u[0, 0]*a + u[0, 1]*b
-            b[:] = u[1, 0]*a + u[1, 1]*b
-            a[:] = zero
+        self._rotate_columns(rows, gates)
         columns = _draw_columns(rows, rng.random(len(rows)))
         result = np.empty((len(rows), self.n), np.uint8)
         result[:, prefix] = bits[keep]
-        result[:, last] = (columns[:, None] >> np.arange(k - 1, -1, -1)) & 1
+        result[:, last] = (columns[:, None] >> np.arange(len(last) - 1, -1, -1)) & 1
         return result, rows[np.arange(len(rows)), columns] * scale[keep]
 
 
@@ -1489,6 +1605,8 @@ def _cancel_inverses(ops, rounding=0.):
 
 @lru_cache(maxsize=256)
 def _local_unitary(name, params, size):
+    if name == "_UNITARY":
+        return np.asarray(params, complex).reshape(size, size)
     gate = gate_1q if size == 2 else gate_2q
     return gate(name, params).numpy().reshape(size, size)
 
@@ -1872,7 +1990,7 @@ class _OracleGroup:
         return group
 
     def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None,
-                 rank_only=False, jump_only=False):
+                 rank_only=False, jump_only=False, dense_bytes=None):
         state = {0: (1, 0)}
         self.uniform_h = _uniform_h(ops)
         self.projected = False
@@ -1942,6 +2060,12 @@ class _OracleGroup:
             # Once a group becomes dense, coalesce in rows when the
             # *entire* table fits. Do not allocate based on a wide register.
             if precision and idx < len(prefix) and len(state) >= pack_at:
+                if dense_bytes is not None and (dense_bytes >> n) < np.dtype(precision).itemsize:
+                    # Replay the complete program in bounded windows. Never feed
+                    # the sampled paths a group that previously fit exactly.
+                    from .wid_interference import full_readout
+                    self.basis = full_readout(n, ops, budget, progress)
+                    return
                 self.projected = precision is np.complex64
                 self.basis = _CoherentRows(n, state, num*a, den*b, prefix[idx+1:], tail, precision)
                 return
@@ -2017,6 +2141,7 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
     if budget is None:
         budget = 3 * _ROW_BYTES
     row_bytes = min(_ROW_BYTES, budget // 3)
+    dense_bytes = _stream_window(budget)
     factors = []
     for wires, ops in groups:
         key = tuple(ops)
@@ -2024,9 +2149,10 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
             group = leaders[key] = _OracleGroup(
                 ops, row_bytes, seed=seed, budget=budget,
                 allow_estimates=allow_estimates, progress=progress, rank_only=rank_only,
-                jump_only=jump_only)
+                jump_only=jump_only, dense_bytes=dense_bytes)
             if isinstance(group.basis, _CoherentRows):
                 row_bytes -= group.basis.rows.nbytes
+                dense_bytes -= group.basis.rows.nbytes
             elif hasattr(group.basis, "ranked"):
                 row_bytes = max(0, row_bytes - len(wires) * 1024)
             elif group.phase_readout is not None:

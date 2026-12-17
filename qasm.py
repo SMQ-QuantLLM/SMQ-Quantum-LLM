@@ -1148,18 +1148,46 @@ def circuit_from_qasm(text: str, *, workspace_mib=None, fold_repeats=False):
     return _assemble(invocations, registry, total_primitives, qregs, cregs, mid_measurement, "2.0")
 
 
+def gate_reader(text, macro_builder=None):
+    """Prepare a restartable OpenQASM 2 source without saving call sites."""
+    registry = {}
+    if "{" in text:
+        # Definitions may follow uses. Retain only the definitions, then
+        # replay the statement stream with the validated registry.
+        for _ in _iter_qasm_structure(text, registry):
+            pass
+    costs = _validate_gate_registry(registry)
+    macro = macro_builder(registry) if registry and macro_builder else None
+    return lambda: _read_gates(text, registry, costs, macro)
+
+
 def iter_flat_gates(text):
     """Resolve a flat, comment-free OpenQASM 2 source one call at a time."""
     if "{" in text:
         raise ValueError("Flat source expected")
+    yield from _read_gates(text, {}, {}, None)
+
+
+def _read_gates(text, registry, costs, macro):
     top = _iter_qasm_structure(text, {})
-    for name, params, wires, _, _, measured in _iter_qasm2_calls(top, {}, {}, {}, {}):
+    for name, params, wires, _, _, measured in _iter_qasm2_calls(top, registry, costs, {}, {}):
         if measured:
             raise ValueError("Wid Step requires terminal measurements")
         if len(set(wires)) != len(wires) or not all(math.isfinite(v) for v in params):
             raise ValueError(f"Invalid gate {name} on wires {wires}")
-        canonical, args = _qasm_gate(name, params)
-        yield canonical, wires, tuple(args)
+        if name in registry:
+            if macro is not None and len(wires) <= 3:
+                canonical, args = macro(name, tuple(params))
+                yield canonical, wires, args
+                continue
+            for gate in _expand_custom(registry[name], params, wires, registry):
+                if len(set(gate.qubits)) != len(gate.qubits) or not all(
+                        math.isfinite(v) for v in gate.params or ()):
+                    raise ValueError(f"Invalid gate {gate.name} on wires {gate.qubits}")
+                yield gate.name, gate.qubits, tuple(gate.params or ())
+        else:
+            canonical, args = _qasm_gate(name, params)
+            yield canonical, wires, tuple(args)
 
 
 def _iter_qasm2_calls(top, registry, macro_costs, qregs, cregs):

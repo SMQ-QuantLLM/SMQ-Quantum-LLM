@@ -573,6 +573,26 @@ class LLMQuantumSimulator:
         )
 
     @staticmethod
+    def iter_wid_shots(qasm: str, shots=1024, seed=42, *, workspace_mib=None, progress=None):
+        """Stream exact (bitstring, amplitude) draws in seed order, including repeats.
+
+        Uses the regular Wid Step sampler without building a record or histogram.
+        """
+        from .wid_register import iter_shots
+        return iter_shots(qasm, shots, seed, workspace_mib=workspace_mib, progress=progress)
+
+    @staticmethod
+    def iter_wid_amplitudes(qasm: str, *, workspace_mib=None, progress=None):
+        """Stream nonzero (bitstring, amplitude) pairs in component order, q[0] first.
+
+        The iterator reads exact Wid digits and skips sampling and ranking. Stop
+        consumption at any time. Reading all outputs can take exponential time.
+        An optional progress(code, output_bits, visits) tracks local digit work.
+        """
+        from .wid_register import iter_amplitudes
+        return iter_amplitudes(qasm, workspace_mib=workspace_mib, progress=progress)
+
+    @staticmethod
     def wid_amplitudes(qasm_or_record, bitstrings, *, jump_only=True, progress=None):
         """Return exact Wid coefficients for full words in declaration order (q[0] first).
 

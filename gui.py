@@ -349,6 +349,8 @@ class _StudioJobs:
             last = now
             if kind == "coefficients":
                 note = Message("Wid Step · Reading {:,} requested amplitudes", size)
+            elif kind == "gates" and not size:
+                note = Message("Wid Step · Reading gate {:,}", index + 1)
             elif kind == "blocks":
                 note = Message("Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time",
                                index + 1, size)
@@ -397,7 +399,9 @@ class _StudioJobs:
             # Reporting the address must never start a second QASM 3 compiler.
             label = summary if _is_qasm3(text) else Message(
                 "Jump read · {:,} qubits · {:,} bits", WidOracle.submit(source).qubits, width)
-            if early_read:
+            # A requested-coefficient lookup has no intermediate ranking.
+            # Keep it active until the actual result or a terminal address.
+            if early_read and bitstrings is None:
                 note = "No shots or amplitudes stored yet. The oracle is running in the background."
                 self._post_wid(stop, "wid_position", (position, width, label, note))
             else:

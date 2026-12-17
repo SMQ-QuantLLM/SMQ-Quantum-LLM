@@ -72,6 +72,7 @@ ZH_CN = {
     "Allow estimates": "允许估算",
     "Jump only": "仅跳转",
     "Wid Step · Gate {:,} of {:,}": "Wid 步进 · 第 {:,} 个门，共 {:,} 个门",
+    "Wid Step · Reading gate {:,}": "Wid 步进 · 正在读取第 {:,} 个门",
     "Wid Step · Stage {:,} of {:,}": "Wid 步进 · 第 {:,} 阶段，共 {:,} 阶段",
     "No early amplitudes available. Jump only skipped full interference.":
         "未获得提前振幅。“仅跳转”已跳过完整干涉求和。",

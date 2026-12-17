@@ -93,7 +93,8 @@ def _fixed_repeats(loop, indices, custom):
 
 
 class _Compiler:
-    def __init__(self, workspace_mib=None):
+    def __init__(self, workspace_mib=None, *, streaming=False):
+        self.streaming = streaming
         self.workspace_mib = (int(os.environ.get("SMQ_TENSOR_MB", "5120"))
                               if workspace_mib is None else workspace_mib)
         self.call_limit = (self.workspace_mib << 20) // _CALL_BYTES
@@ -242,10 +243,14 @@ class _Compiler:
 
     def measure(self, source, target, env):
         wires = self.resolve(source, self.wires, env)
-        bits = self.resolve(target, self.bits, env) if target is not None else [None] * len(wires)
-        if len(wires) != len(bits):
+        bits = self.resolve(target, self.bits, env) if target is not None else None
+        if bits is not None and len(wires) != len(bits):
             _error(source, "mismatched measurement widths")
-        self.measurements.extend(zip(wires, bits))
+        if self.streaming:
+            # Wid only needs to enforce terminal measurement ordering.
+            self.measurements[:] = [True]
+        else:
+            self.measurements.extend(zip(wires, bits if bits is not None else [None] * len(wires)))
 
     def gates(self, node, env, formal=None):
         if isinstance(node, ast3.QuantumPhase):
@@ -309,8 +314,23 @@ class _Compiler:
         count = max(map(len, columns), default=1)
         if any(len(col) not in (1, count) for col in columns):
             _error(node, "mismatched register widths")
-        if formal is None:
+        if formal is None and not self.streaming:
             self.check_calls(node, count * abs(repeats))
+        if self.streaming and formal is None and abs(repeats) > 1:
+            if name in _PERIOD and name not in self.registry:
+                repeats = abs(repeats) % _PERIOD[name]
+            elif name == "gphase":
+                args = (args[0] * abs(repeats),)
+                repeats = 1
+            elif name != "cu":
+                from .wid_precision import wide
+                gate, values = _qasm_gate(name, args)
+                ctx = wide.clone()
+                with ctx.extraprec(abs(repeats).bit_length()):
+                    power = _gate_matrix(ctx, gate, values) ** abs(repeats)
+                name = "_UNITARY"
+                args = tuple(complex(z) for row in power.tolist() for z in row)
+                repeats = 1
         for row in range(count):
             qs = tuple(col[0 if len(col) == 1 else row] for col in columns)
             if len(set(qs)) != len(qs):
@@ -547,16 +567,37 @@ def _uses_index(node, name):
     return False
 
 
-def _walk_gates(compiler, items, env, local=False):
+def _walk_gates(compiler, items, env, local=False, macro=None):
     """Stream resolved calls and validate declarations and terminal readout."""
     for node in items:
         if isinstance(node, ast3.ForInLoop):
-            for i in compiler.indices(node.set_declaration, env):
-                yield from _walk_gates(compiler, node.block, {**env, node.identifier.name: i}, True)
+            indices = compiler.indices(node.set_declaration, env)
+            count = _fixed_repeats(node, indices, compiler.registry)
+            if count is not None:
+                if count == _PERIOD[node.block[0].name.name]:
+                    # Validate the operand once, then drop the exact identity.
+                    for _ in _walk_gates(compiler, node.block, env, True, macro):
+                        pass
+                    continue
+                indices = indices[:count]
+            for i in indices:
+                yield from _walk_gates(compiler, node.block, {**env, node.identifier.name: i}, True, macro)
         elif isinstance(node, (ast3.QuantumGate, ast3.QuantumPhase)):
             if compiler.measurements:
                 _error(node, "only terminal measurements are supported")
             for g, params, wires in compiler.gates(node, env):
+                if g == "_UNITARY":
+                    yield g, wires, params
+                    continue
+                if g in compiler.registry:
+                    if len(wires) <= 3:
+                        name, args = macro(g, tuple(params))
+                        yield name, wires, args
+                    else:
+                        from .qasm import _expand_custom
+                        for op in _expand_custom(compiler.registry[g], params, wires, compiler.registry):
+                            yield op.name, op.qubits, tuple(op.params or ())
+                    continue
                 name, args = _qasm_gate(g, params)
                 if not all(math.isfinite(a) for a in args):
                     _error(node, "non-finite gate parameter")
@@ -565,29 +606,77 @@ def _walk_gates(compiler, items, env, local=False):
             compiler.statements((node,), env, local=local)
 
 
-def iter_chain_gates(text, workspace_mib):
-    """Walk an indexed chain without retaining the resolved gate sequence."""
+def wid_gates(text, workspace_mib):
+    """Walk the static syntax tree without storing a resolved invocation list."""
+    from .wid_leaders import macro_reader
+
+    compiler = _Compiler(workspace_mib, streaming=True)
+    yield from _walk_gates(compiler, _compile(text), compiler.constants,
+                           macro=macro_reader(compiler.registry))
+
+
+def needs_gate_stream(text, workspace_mib):
+    """Check source-level repetition before asking the list compiler for storage."""
+    nodes = _compile(text)
+    if any(isinstance(node, (ast3.QuantumGate, ast3.QuantumPhase)) and
+           any(m.modifier.name == "pow" for m in node.modifiers) for node in nodes):
+        return True
+    if any(isinstance(node, (ast3.ForInLoop, ast3.QuantumGateDefinition)) for node in nodes):
+        return True
+    # One register broadcast can represent many calls.
+    limit = _Compiler(workspace_mib).call_limit
+    return len(nodes) > limit or (any(
+        isinstance(node, ast3.QuantumGate) and
+        any(isinstance(q, (ast3.Identifier, ast3.Concatenation)) for q in node.qubits)
+        for node in nodes) and declared_qubits(text) * len(nodes) > limit)
+
+
+def oversized_program(text, workspace_mib):
+    """Is the legacy list too large? Never build it just to find out."""
     compiler = _Compiler(workspace_mib)
+    try:
+        compiler.check_program(_compile(text), False)
+    except QASMExpansionError:
+        return True
+    # Dependent bounds and broadcasts are known only at the call site.
+    for i, _ in enumerate(wid_gates(text, workspace_mib)):
+        if i >= compiler.call_limit:
+            return True
+    return False
+
+
+def indexed_gates(text, workspace_mib, *, chain_only=False):
+    """Walk indexed calls without retaining the resolved gate sequence."""
+    compiler = _Compiler(workspace_mib, streaming=True)
     nodes = _compile(text)
 
     def supported(items):
         for node in items:
             if isinstance(node, ast3.ForInLoop):
-                # Fixed repetitions belong to the operator-power evaluator.
-                if not _uses_index(node.block, node.identifier.name) or not supported(node.block):
+                # Reduce a fixed periodic gate before walking its operands.
+                # Other fixed bodies belong to the operator-power evaluator.
+                if not _uses_index(node.block, node.identifier.name) and (
+                        chain_only or _fixed_repeats(node, range(1), ()) is None):
+                    return False
+                if not supported(node.block):
                     return False
             elif isinstance(node, ast3.QuantumGateDefinition):
                 return False
             elif isinstance(node, (ast3.QuantumGate, ast3.QuantumPhase)):
                 if any(m.modifier.name == "pow" for m in node.modifiers):
                     return False
-                if len(node.qubits) > 1 and node.name.name.lower() not in (
+                if chain_only and len(node.qubits) > 1 and node.name.name.lower() not in (
                         "cz", "cp", "cu1", "cphase", "rzz"):
                     return False
         return True
 
     if supported(nodes):
-        yield from _walk_gates(compiler, nodes, compiler.constants)
+        return _walk_gates(compiler, nodes, compiler.constants)
+    return None
+
+
+def iter_chain_gates(text, workspace_mib):
+    yield from indexed_gates(text, workspace_mib, chain_only=True) or ()
 
 
 def _rotation_sum(ctx, compiler, expr, env, variable, indices):
@@ -944,7 +1033,7 @@ def local_loop_product(text, workspace_mib, *, preserve_range=False):
     from .wid_precision import wide
 
     nodes = _compile(text)
-    compiler = _Compiler(workspace_mib)
+    compiler = _Compiler(workspace_mib, streaming=True)
     ctx = wide.clone()
     # Account for high-precision cells and temporary copies. Check before
     # joining components, especially before forming a square loop operator.

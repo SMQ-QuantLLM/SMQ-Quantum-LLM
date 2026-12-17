@@ -82,8 +82,8 @@ class _FramePhase:
         self.pair(value, links)
 
 
-def _anchor(n, gates):
-    """One complex reference for C|0>, using only n binary coordinates.
+def _affine_frame(n, gates):
+    """Represent C|0> with affine output wires and a quadratic phase.
 
     Free output wires are coordinates. Each other wire is an affine parity
     of them, with bit zero the constant. The phase is i to a quadratic.
@@ -137,6 +137,12 @@ def _anchor(n, gates):
                 q.pair(signs[a], mask)
                 signs[a] = mask
                 free |= mask
+    return signs, q, free
+
+
+def _anchor(n, gates):
+    """One complex reference for C|0>, using only n binary coordinates."""
+    signs, q, _ = _affine_frame(n, gates)
     reference = sum((row & 1) << i for i, row in enumerate(signs))
     return reference, q.phase / abs(q.phase)
 
