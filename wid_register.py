@@ -37,7 +37,8 @@ _PROJECTED_RANKED_SHOTS = b"WID\x08"
 _HALF_RANKED = b"WID\x09"
 _HALF_RANKED_SHOTS = b"WID\x0a"
 _OVERLAP = b"WID\x0b"  # mask of |+> wires and a single complex overlap
-_RANKINGS = (_RANKED, _PROJECTED_RANKED, _HALF_RANKED)
+_SELECTED = b"WID\x0c"  # exact amplitudes in request order, including zeros
+_RANKINGS = (_RANKED, _PROJECTED_RANKED, _HALF_RANKED, _SELECTED)
 _ARCHIVES = (_RANKED_SHOTS, _PROJECTED_RANKED_SHOTS, _HALF_RANKED_SHOTS)
 _RECORDS = (_END, _PROJECTED_END, _OVERLAP) + _RANKINGS + _ARCHIVES
 _LAYOUT = struct.Struct(">QQ")  # input byte length, qubits
@@ -57,6 +58,7 @@ class WidResult:
     projected: bool = False
     probable_half: bool = False
     overlap: tuple[str, wide.mpc] | None = None
+    requested: bool = False
 
     @property
     def top_only(self):
@@ -117,9 +119,32 @@ def _unpack(register, tag):
     return data if tag in _RECORDS else data.tobytes()
 
 
+def _bitstrings(words, n=None):
+    """Validate whole-register words, preserving first occurrence and leading zeros."""
+    if isinstance(words, str):
+        words = words.replace(",", " ").split()
+    unique = {}
+    for word in words:
+        if not isinstance(word, str) or not re.fullmatch(r"[01]+", word):
+            raise ValueError("Enter binary bitstrings using only 0 and 1, with q[0] first.")
+        if n is None:
+            n = len(word)
+        if len(word) != n:
+            raise ValueError(f"Expected {n} bits per state, received {len(word)}. Include every qubit.")
+        unique[word] = None
+    if not unique:
+        raise ValueError("Enter at least one bitstring.")
+    return list(unique)
+
+
 def encode_run(qasm: str, shots: int = 1024, seed: int = 42, top: int = 16, *,
-               top_only: bool = False) -> int:
-    """Compact runs omit shot rows. Only sampled rankings use the draw budget."""
+               top_only: bool = False, bitstrings=None) -> int:
+    """Explicit bitstrings request coefficients only, in q[0]-first order."""
+    if bitstrings is not None:
+        if not isinstance(qasm, str) or not qasm.strip():
+            raise ValueError("Expected OpenQASM text")
+        words = _bitstrings(bitstrings)
+        return _pack(_START, json.dumps([qasm, 0, 0, len(words), words], ensure_ascii=False).encode())
     shots, seed, top = map(index, (shots, seed, top))
     if not isinstance(qasm, str) or not qasm.strip() or (not top_only and shots < 1) or top < 1:
         raise ValueError("Expected OpenQASM text and positive shots and top")
@@ -195,14 +220,14 @@ class WidOracle:
         from .wid_jump import WID_LEADERS
 
         source = self.at_tick(0).register
-        qasm, shots, _, top, _ = _request(source)
+        qasm, shots, _, top, _, words = _request(source, with_words=True)
         if _is_qasm3(qasm):
             from .qasm3 import declared_qubits
             n = declared_qubits(qasm.removeprefix("\ufeff"))
         else:
             n = _qasm2_width(_strip_qasm_comments(qasm))
         # Coupled leaders can include a word even if a short run never draws it.
-        slots = min(top, WID_LEADERS)
+        slots = top if words else min(top, WID_LEADERS)
         if n < slots.bit_length():
             slots = 1 << n
         return n, shots, slots
@@ -262,7 +287,8 @@ class WidOracle:
         from .wid_jump import (WID_LEADERS, WidJumpUnavailable, WidWorkspaceExceeded,
                                coupled_factors, leader_factors)
 
-        circuit, n, shots, seed, top, budget, draws = _program(source, None, jump_only=jump_only)
+        circuit, n, shots, seed, top, budget, draws = _program(
+            source, None, jump_only=jump_only, progress=progress)
         if isinstance(circuit, _DirectRanking):
             value = circuit.register
             if publish is not None:
@@ -501,7 +527,7 @@ def read_position(register: int, *, on_raw=None, on_jump=None, on_address=None, 
         if saved is not None and saved.matches(register):
             kind = _tag(saved.register)
             reusable = jump_only if kind == _OVERLAP else (
-                allow_estimates or kind in (_END, _RANKED, _RANKED_SHOTS))
+                allow_estimates or kind in (_END, _RANKED, _RANKED_SHOTS, _SELECTED))
             if not evaluate or reusable:
                 return saved.register, read_run(saved.register)
         if not evaluate:
@@ -535,13 +561,15 @@ def read_position(register: int, *, on_raw=None, on_jump=None, on_address=None, 
     return _inspect_position(wid_jump(register), None, on_raw)
 
 
-def _inspect_position(endpoint, oracle, on_raw, *, saved=None):
-    if _tag(endpoint) in _RECORDS:
-        return endpoint, read_run(endpoint)
-    if saved is not None:
+def _inspect_position(endpoint, oracle, on_raw, *, saved=None, bitstrings=None):
+    if saved is not None and _tag(endpoint) not in _RECORDS:
         source = advance((endpoint.bit_length() + 7) & ~7, endpoint, 1)
         if saved.matches(source):
-            return saved.register, read_run(saved.register)
+            endpoint = saved.register
+    if _tag(endpoint) in _RECORDS:
+        if bitstrings is not None:
+            endpoint = select_amplitudes(endpoint, bitstrings)
+        return endpoint, read_run(endpoint)
     if on_raw is not None:
         on_raw(endpoint, oracle)
     return endpoint, None
@@ -680,17 +708,23 @@ def _draw_digits(readout, bits, wires, uniforms):
     bits[np.ix_(order[first:], wires)] = row
 
 
-def _request(register):
+def _request(register, *, with_words=False):
     qasm, shots, seed, top, *extra = json.loads(_unpack(register, _START))
+    words = None
+    if len(extra) == 1 and isinstance(extra[0], list):
+        words = _bitstrings(extra.pop())
+        if shots or top != len(words):
+            raise ValueError("Invalid Wid amplitude request")
     # Older top-only inputs did not include a search budget.
     draws = extra[0] if extra else shots or 4096
     if (not isinstance(qasm, str) or any(type(x) is not int for x in (shots, seed, top, draws))
             or shots < 0 or top < 1 or draws < 1 or len(extra) > 1 or (shots and extra)):
         raise ValueError("Invalid Wid request")
-    return qasm, shots, seed, top, draws
+    fields = qasm, shots, seed, top, draws
+    return fields + (words,) if with_words else fields
 
 
-def _direct_product(text, workspace_mib, rank_only):
+def _direct_product(text, workspace_mib, rank_only, *, lookup=False):
     """Read compact loop components or walk a chain twice from its source."""
     from .wid_jump import _OracleGroup, _WORKING_TERMS, _ROW_BYTES, WID_LEADERS, _local_unitary
     from .wid_chain import chain_readout
@@ -698,9 +732,11 @@ def _direct_product(text, workspace_mib, rank_only):
     if _is_qasm3(text):
         from .qasm3 import declared_qubits, iter_chain_gates, local_loop_product
 
-        product = local_loop_product(text, workspace_mib)
+        product = local_loop_product(text, workspace_mib, preserve_range=lookup)
         if product is not None:
             n, groups = product
+            if lookup:
+                return n, list(groups.items())
             return n, [(wires, _OracleGroup.from_state(state))
                        for wires, state in sorted(groups.items())]
         n = declared_qubits(text)
@@ -718,15 +754,89 @@ def _direct_product(text, workspace_mib, rank_only):
     budget = min(_ROW_BYTES, (workspace_mib << 20) // 3)
     chain = chain_readout(n, operations, budget, _local_unitary, WID_LEADERS if rank_only else 0)
     if chain is not None:
+        if lookup:
+            return n, [(tuple(range(n)), chain)]
         return n, [(tuple(range(n)), _OracleGroup.from_chain(chain))]
     return None
 
 
-def _program(register, workspace_mib, *, jump_only=False):
-    qasm, shots, seed, top, draws = _request(register)
+def _coefficients(bits, factors, gates):
+    """Read the specified output words, undoing the suffix on a private batch."""
+    count, n = bits.shape
+    phases = _apply_suffix(bits, gates, backward=True, extended=n >= 2*SCALE_BITS) if gates else None
+    product = Product(count, n)
+    unused = np.ones(n, dtype=bool)
+    for wires, readout in factors:
+        if not wires:
+            continue
+        unused[list(wires)] = False
+        local = bits[:, wires]
+        if hasattr(readout, "coefficients"):
+            values = readout.coefficients(local)
+        else:
+            padding = -len(wires) % 8
+            codes = [int.from_bytes(row, "big") >> padding for row in np.packbits(local, axis=1)]
+            # Several global words can share the very same local coefficient.
+            table = {i: readout[i] for i in dict.fromkeys(codes)}
+            values = [table[i] for i in codes]
+        product.multiply(values, readout if hasattr(readout, "uniform_h") else None)
+    amps = product.result()
+    # Unused wires are still |0>, even when a suffix later permutes them.
+    amps[bits[:, unused].any(axis=1)] = 0
+    return amps * phases if phases is not None else amps
+
+
+def _requested_record(qasm, words, source, workspace_mib, jump_only, progress):
+    """Read coefficients directly, never through sampled or top-k candidates."""
+    from .wid_jump import _ROW_BYTES, _check, coupled_factors
+
+    text = qasm.removeprefix("\ufeff")
+    if _is_qasm3(text):
+        from .qasm3 import declared_qubits
+        n = declared_qubits(text)
+    else:
+        n = _qasm2_width(_strip_qasm_comments(text))
+    _bitstrings(words, n)
+    budget = workspace_mib << 20
+    _check(len(words) * ((n + 7)//8 + WIDE_BYTES), budget)
+    direct = _direct_product(text, workspace_mib, False, lookup=True)
+    gates = ()
+    if direct is not None:
+        n, factors = direct
+    else:
+        circuit, n = circuit_from_qasm(text, workspace_mib=workspace_mib, fold_repeats=jump_only)
+        if circuit.qasm_mid_measurement:
+            raise ValueError("Wid Step requires terminal measurements")
+        gates = _take_suffix(circuit)
+
+        def report(code, width, visits):
+            progress("coefficients", 0, len(words), 0, len(words))
+
+        # The ranked inverse exposes random-access digits. Do not call its
+        # strongest() method, which would search unrelated output words.
+        _, factors = coupled_factors(circuit, min(budget, _ROW_BYTES), source,
+                                     (source.bit_length()+7) & ~7, ranked=True,
+                                     progress=report if progress else None)
+    packed, values = bytearray(), []
+    batch = min(_draw_batch(n), max(1, budget // (8*n + 512)))
+    for start in range(0, len(words), batch):
+        if progress:
+            progress("coefficients", start, len(words), start, len(words))
+        chunk = words[start:start+batch]
+        bits = np.frombuffer("".join(chunk).encode("ascii"), np.uint8).reshape(-1, n) - 48
+        packed.extend(np.packbits(bits, axis=1).tobytes())
+        values.extend(_coefficients(bits, factors, gates))
+    return _ranked_record(n, bytes(packed), amplitudes(values), requested=True)
+
+
+def _program(register, workspace_mib, *, jump_only=False, progress=None):
+    qasm, shots, seed, top, draws, words = _request(register, with_words=True)
     size_mib = int(workspace_default()) if workspace_mib is None else index(workspace_mib)
     if size_mib < 1:
         raise ValueError("Wid Step workspace must be a positive number of MiB")
+    if words:
+        record = _requested_record(qasm, words, register, size_mib, jump_only, progress)
+        return _DirectRanking(record), len(words[0]), 0, seed, top, size_mib << 20, draws
     if jump_only:
         text = qasm.removeprefix("\ufeff")
         product = _direct_product(text, size_mib, not shots)
@@ -764,6 +874,8 @@ def execute_run(register: int, *, workspace_mib=None, progress_cb=None, sample_p
     from .wid_jump import jump_factors
 
     circuit, n, shots, seed, top, budget, draws = _program(register, workspace_mib)
+    if isinstance(circuit, _DirectRanking):
+        return circuit.register
     gate_count = circuit.primitive_count
     gates = _take_suffix(circuit)
     factors = jump_factors(circuit, budget, progress_cb, gate_cb, ranked=shots == 0 or rank_shots)
@@ -1066,20 +1178,7 @@ def _readout(factors, gates, n, shots, seed, top, size, address,
         counts_cb(n, gate_count, counts)
     words = list(islice(counts, min(top, len(counts))))
     source = np.frombuffer("".join(words).encode("ascii"), np.uint8).reshape(-1, n) - 48
-    phases = None
-    if gates:
-        phases = _apply_suffix(source, gates, backward=True, extended=n >= 2 * SCALE_BITS)
-    product = Product(len(words), n)
-    for wires, readout in factors:
-        if wires:
-            indices = [int.from_bytes(row, "big") for row in
-                       np.packbits(source[:, wires], axis=1, bitorder="big")]
-            padding = -len(wires) % 8
-            product.multiply([readout[i >> padding] for i in indices], readout)
-    amps = product.result()
-    if phases is not None:
-        amps = amps * phases
-    del factors, readout
+    amps = _coefficients(source, factors, gates)
     if amps.dtype == object:
         ranked = b"".join((int(w, 2) << (-n % 8)).to_bytes((n+7)//8, "big") for w in words)
         return _archive_record(n, size, ranked, amps, data[8 + _LAYOUT.size:], address, projected)
@@ -1102,13 +1201,15 @@ def _overlap_record(ket, value):
     return _pack(_OVERLAP, _LAYOUT.pack(len(ket), field) + mask + data)
 
 
-def _ranked_record(n, packed_rows, amps, *, projected=False, probable_half=False):
+def _ranked_record(n, packed_rows, amps, *, projected=False, probable_half=False, requested=False):
     """Seal only the selected words and their complex coefficients, in rank order."""
     count = len(amps)
     if not count or len(packed_rows) != count * ((n + 7) // 8):
         raise ValueError("Invalid number of ranked states")
     field, values = encode_coefficients(amps)
     data = _LAYOUT.pack(n, field) + packed_rows + values
+    if requested:
+        return _pack(_SELECTED, data)
     tag = _PROJECTED_RANKED if projected else _RANKED
     return _pack(_HALF_RANKED if probable_half else tag, data)
 
@@ -1153,6 +1254,28 @@ def read_top(register, limit=16):
     return _decode_ranking(*_ranked_fields(register), limit)
 
 
+def select_amplitudes(register, bitstrings):
+    """Copy explicitly stored coefficients to a new record in the requested order."""
+    tag = _tag(index(register))
+    if tag in (_RANKED, _RANKED_SHOTS, _SELECTED):
+        # Modern archives store the coefficients separately from the shots.
+        stored = read_top(register, limit=None)
+    elif tag == _END:
+        stored = read_run(register).amplitudes
+    elif tag in _RECORDS:
+        raise ValueError("This record contains estimates or an overlap. Supply the circuit for exact amplitudes.")
+    else:
+        raise ValueError("Expected a completed Wid record")
+    n = len(next(iter(stored)))
+    words = _bitstrings(bitstrings, n)
+    for word in words:
+        if word not in stored:
+            raise ValueError(f"Amplitude for {word} is absent from this record. Supply the original circuit.")
+    packed = b"".join((int(w, 2) << (-n % 8)).to_bytes((n+7)//8, "big") for w in words)
+    values = amplitudes([stored[w] for w in words])
+    return _ranked_record(n, packed, values, requested=True)
+
+
 def _decode_ranking(n, count, rows, amplitudes, limit=None):
     k = count if limit is None else min(count, index(limit))
     if k < 1:
@@ -1185,7 +1308,9 @@ def read_run(register: int) -> WidResult:
         return WidResult("", 0, 1, (), {}, {}, overlap=(ket, value))
     if tag in _RANKINGS:
         amplitudes = read_top(register, limit=None)
-        return WidResult("", 0, len(amplitudes), (), {}, amplitudes, tag != _RANKED, tag == _HALF_RANKED)
+        return WidResult("", 0, len(amplitudes), (), {}, amplitudes,
+                         tag in (_PROJECTED_RANKED, _HALF_RANKED), tag == _HALF_RANKED,
+                         requested=tag == _SELECTED)
     if tag in _ARCHIVES:
         size, n, count, ranked, values, packed, clock = _archive_fields(register)
         start = advance(8 * size, clock, 1)

@@ -88,6 +88,13 @@ ZH_CN = {
     "Wid Step · Amplitudes and ordered shots": "Wid 步进 · 振幅及按顺序保存的采样结果",
     "Wid Step · Early amplitudes · Oracle running": "Wid 步进 · 提前读取的振幅 · 预言机运行中",
     "Wid Step · Top states only": "Wid 步进 · 仅显示概率最高的态",
+    "Amplitudes · q[0] first": "指定振幅 · q[0] 在前",
+    "Enter full bitstrings such as 0000, 1010 with q[0] first. Separate with commas or spaces. Leave blank for normal sampling.":
+        "输入完整比特串，例如 0000, 1010，q[0] 在前，多个比特串用逗号或空格分隔。留空则按原设置采样。",
+    "Wid Step · Requested amplitudes · q[0] first · No shots": "Wid 步进 · 指定振幅 · q[0] 在前 · 未采样",
+    "Wid Step · Reading {:,} requested amplitudes": "Wid 步进 · 正在读取 {:,} 个指定振幅",
+    "{:,} requested amplitudes": "{:,} 个指定振幅",
+    "{:,} qubits · {:,} requested amplitudes · {:.1f} ms": "{:,} 个量子比特 · {:,} 个指定振幅 · {:.1f} 毫秒",
     "Copy Wid overlap": "复制 Wid 重叠振幅",
     "Wid Step · Overlap only · |0⟩ on measured wires, |+⟩ on the rest · No bitstring ranking":
         "Wid 步进 · 仅显示重叠振幅 · 已测量位取 |0⟩，其余位取 |+⟩ · 无比特串排名",

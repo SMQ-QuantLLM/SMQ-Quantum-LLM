@@ -449,7 +449,18 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.wid_jump_only.setToolTip("Read a saved result or start the oracle and show amplitudes as soon as available.")
         self.wid_jump_only.toggled.connect(lambda: self._sampling_changed(self.sampling.currentIndex()))
         self.wid_jump_only.hide()
-        box.addWidget(self.wid_jump_only)
+        query = layout(gap=10)
+        query.addWidget(self.wid_jump_only)
+        self.wid_bits = W.QLineEdit()
+        self.wid_bits.setMaxLength(2**31 - 1)
+        self.wid_bits.setAccessibleName("Amplitudes · q[0] first")
+        self.wid_bits.setPlaceholderText("Amplitudes")
+        self.wid_bits.setToolTip("Enter full bitstrings such as 0000, 1010 with q[0] first. Separate with commas or spaces. Leave blank for normal sampling.")
+        self.wid_bits.setClearButtonEnabled(True)
+        self.wid_bits.textChanged.connect(lambda: self._sampling_changed(self.sampling.currentIndex()))
+        self.wid_bits.hide()
+        query.addWidget(self.wid_bits, 1)
+        box.addLayout(query)
         self.wid_early = button("Copy jump", "copy", self._copy_wid_jump)
         self.wid_early.hide()
         box.addWidget(self.wid_early)
@@ -486,11 +497,11 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.wid_top.setVisible(wid)
         self.wid_estimates.setVisible(wid)
         self.wid_jump_only.setVisible(wid)
+        self.wid_bits.setVisible(wid)
         if self._skip_preview != (wid and self.wid_jump_only.isChecked()):
             self._skip_preview = wid and self.wid_jump_only.isChecked()
             self.preview_timer.start()
-        for field in (self.fields[0], self.fields[3]):
-            field.setEnabled(not self.busy)
+        self._wid_controls(wid)
         self.wid_copy.setEnabled(self._wid_value is not None and not self.busy)
         if not self.busy:
             self.run_button.setEnabled(wid or self.sim is not None)
@@ -505,6 +516,12 @@ class Studio(W.QMainWindow, _StudioJobs):
         self._projection_visibility()
         self.ui.bind(self.settings_info.setToolTip, SAMPLING_TIP if triple else self.compare_tip)
         self._mark_previous()
+
+    def _wid_controls(self, wid):
+        selected = wid and bool(self.wid_bits.text().strip())
+        self.wid_bits.setEnabled(not self.busy)
+        for field in (*self.fields, self.wid_top, self.wid_estimates):
+            field.setEnabled(not self.busy and not selected)
 
     def _circuit_panel(self):
         self.preview_card = frame()
@@ -1098,6 +1115,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.wid_top.isChecked(),
             self.wid_estimates.isChecked(),
             self.wid_jump_only.isChecked(),
+            self.wid_bits.text().strip(),
             *(x.text() for x in self.fields),
         )
 
@@ -1108,6 +1126,8 @@ class Studio(W.QMainWindow, _StudioJobs):
                      if self.last.get("top_only") else Message("{:,} shots", self.last["shots"]))
             if self.last.get("wid_overlap"):
                 label = "Overlap"
+            elif self.last.get("wid_requested"):
+                label = Message("{:,} requested amplitudes", len(self.last["exact_amp_map"]))
             self.ui.bind(self.run_label.setText, "Previous run" if changed else label)
             self.run_label.setStyleSheet(f"color:{GOLD if changed else SUB}")
             self.ui.bind(self.run_label.setToolTip,
@@ -1131,14 +1151,12 @@ class Studio(W.QMainWindow, _StudioJobs):
             self.compare,
             self.neural_amps,
             self.one_shot,
-            self.wid_top,
-            self.wid_estimates,
             self.wid_jump_only,
-            *self.fields,
         ):
             widget.setEnabled(not kind)
         self.editor.setReadOnly(bool(kind))
         mode = tuple(SAMPLING_MODES.values())[self.sampling.currentIndex()]
+        self._wid_controls(mode == "wid")
         self.run_button.setEnabled(not kind and (self.sim is not None or mode == "wid"))
         self.wid_copy.setEnabled(not kind and self._wid_value is not None)
         self.ui.bind(self.run_button.setText,
@@ -1165,11 +1183,12 @@ class Studio(W.QMainWindow, _StudioJobs):
             self._wid_early = None
             self.wid_early.hide()
         text = self.editor.toPlainText()
-        if order == "wid" and text.lstrip().startswith(("0x", "0X")):
+        words = self.wid_bits.text().strip() if wid else ""
+        if wid and (words or text.lstrip().startswith(("0x", "0X"))):
             self.running_revision = self._snapshot()
             self._busy("running", "Reading Wid register…")
             self._start_execution(text, None, None, None, None, None, None, False, triple_moments=order,
-                                  wid_jump_only=self.wid_jump_only.isChecked())
+                                  wid_jump_only=self.wid_jump_only.isChecked(), wid_bitstrings=words or None)
             return
         values = []
         for field, cast in zip(self.fields, (int, int, float, int)):
@@ -1407,6 +1426,8 @@ class Studio(W.QMainWindow, _StudioJobs):
             self._status("Complex sum in progress", BLUE)
         elif res.get("amplitude_stopped"):
             self._status("Complex sum stopped", GOLD)
+        elif res.get("wid_requested"):
+            self._status(Message("{:,} qubits · {:,} requested amplitudes · {:.1f} ms", res["n"], len(rows), ms))
         elif res.get("wid_overlap"):
             self._status(Message("{:,} qubits · One overlap · {:.1f} ms", res["n"], ms))
         elif res.get("top_only"):

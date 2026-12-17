@@ -937,7 +937,7 @@ def symmetric_peaks(text, workspace_mib, limit, *, allow_overlap=False):
     return _weight_peak(compiler.n, width, ones, program, limit)
 
 
-def local_loop_product(text, workspace_mib):
+def local_loop_product(text, workspace_mib, *, preserve_range=False):
     """Evaluate compact components from syntax without retaining gate invocations."""
     import numpy as np
     from .wid_jump import _WORKING_TERMS
@@ -1143,7 +1143,9 @@ def local_loop_product(text, workspace_mib):
         ordered = tuple(sorted(wires))
         axes = tuple(wires.index(q) for q in ordered)
         vector = state.reshape((2,) * len(wires)).transpose(axes).ravel()
-        groups[ordered] = tuple(map(complex, vector))
+        # A requested coefficient can be too small for a binary64 component.
+        # Keep the original values until the lookup has selected the rows.
+        groups[ordered] = vector if preserve_range else tuple(map(complex, vector))
     return compiler.n, groups
 
 

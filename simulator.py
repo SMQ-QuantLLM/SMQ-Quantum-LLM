@@ -573,6 +573,25 @@ class LLMQuantumSimulator:
         )
 
     @staticmethod
+    def wid_amplitudes(qasm_or_record, bitstrings, *, jump_only=True, progress=None):
+        """Return exact Wid coefficients for full words in declaration order (q[0] first).
+
+        Supply QASM text to compute new coefficients or a saved integer (or its hex text) to
+        select stored entries. Duplicate requests keep their first position.
+        """
+        from .wid_register import encode_run, read_position, read_run, select_amplitudes
+
+        if isinstance(qasm_or_record, str) and qasm_or_record.lstrip().startswith(("0x", "0X")):
+            qasm_or_record = int(qasm_or_record, 16)
+        if not isinstance(qasm_or_record, str):
+            return read_run(select_amplitudes(qasm_or_record, bitstrings)).amplitudes
+        request = encode_run(qasm_or_record, bitstrings=bitstrings)
+        _, result = read_position(request, jump_only=jump_only, progress=progress)
+        if result is None:
+            raise ValueError("Wid could not compute the requested amplitudes within the available workspace.")
+        return result.amplitudes
+
+    @staticmethod
     def wid_step(register: int, *, on_raw=None, on_jump=None, on_address=None, on_preview=None,
                  progress=None, allow_estimates=False, evaluate=True, saved=None, jump_only=False):
         """Publish on_address(position) from the clock thread while the oracle runs.

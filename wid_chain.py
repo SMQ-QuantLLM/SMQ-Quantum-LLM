@@ -65,6 +65,18 @@ class _Chain:
             sites[i] = q.reshape(2, -1, 2).transpose(0, 2, 1)
             sites[i - 1] = sites[i - 1] @ r.T
 
+    def coefficients(self, bits):
+        """Follow each requested word through the chain, retaining its phase."""
+        prefix = np.ones((len(bits), 1), complex)
+        scale = Product(len(bits), len(self.path))
+        for wire, site in zip(self.path, self.sites):
+            prefix = np.einsum("bi,bij->bj", prefix, site[bits[:, wire]])
+            norm = np.max(np.abs(prefix), axis=1)
+            # An impossible prefix stays zero for the rest of the chain.
+            prefix /= np.where(norm, norm, 1.)[:, None]
+            scale.multiply(norm)
+        return prefix[:, 0] * scale.result()
+
     def draw(self, rng, first):
         bits = np.empty((len(first), len(self.path)), np.uint8)
         prefix = np.ones((len(first), 1), complex)

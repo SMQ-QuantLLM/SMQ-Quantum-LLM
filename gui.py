@@ -313,7 +313,7 @@ class _StudioJobs:
         self.q.put(("wid_position", (value, width, summary, note)))
 
     def _read_wid(self, text, shots, seed, top, *, top_only=False, allow_estimates=False,
-                  jump_only=False, stop=None):
+                  jump_only=False, stop=None, bitstrings=None):
         """Run QASM or inspect a pasted integer at its saved position."""
         from .wid_register import WidOracle, WidSnapshot, _inspect_position, encode_run
 
@@ -323,13 +323,16 @@ class _StudioJobs:
             value = int(text.strip(), 16)
             if not value:
                 raise ValueError("Expected a positive Wid register")
-            value, result = _inspect_position(value, None, self._raw_wid,
+            value, result = _inspect_position(value, None, self._raw_wid, bitstrings=bitstrings,
                                               saved=self._wid_saved if jump_only else None)
             if result is not None:
                 self._post_wid(stop, "result", self._wid_result(value, result, started))
             return
 
-        source = encode_run(text, shots, seed, top, top_only=top_only or shots == 0)
+        if bitstrings is not None:
+            allow_estimates = False
+        source = encode_run(text, shots, seed, top, top_only=top_only or shots == 0,
+                            bitstrings=bitstrings)
         width = (source.bit_length() + 7) & ~7
         summary = Message("Jump read · {:,} bits", width)
         early_read = jump_only or allow_estimates
@@ -344,7 +347,9 @@ class _StudioJobs:
             if now - last < .2:
                 return
             last = now
-            if kind == "blocks":
+            if kind == "coefficients":
+                note = Message("Wid Step · Reading {:,} requested amplitudes", size)
+            elif kind == "blocks":
                 note = Message("Wid Step · Full interference · Block {:,} of 2^{} · May take exponential time",
                                index + 1, size)
             elif jump_only:
@@ -434,7 +439,9 @@ class _StudioJobs:
     @staticmethod
     def _wid_result(value, result, started):
         values = result.amplitudes
-        if result.overlap is not None:
+        if result.requested:
+            note = "Wid Step · Requested amplitudes · q[0] first · No shots"
+        elif result.overlap is not None:
             ket, amplitude = result.overlap
             values = {ket: amplitude}
             note = "Wid Step · Overlap only · |0⟩ on measured wires, |+⟩ on the rest · No bitstring ranking"
@@ -449,6 +456,7 @@ class _StudioJobs:
             n=len(next(iter(values))), gates=0, shots=len(result.shots), top=result.top,
             counts=result.counts, exact_amp_map=values, wid_register=value,
             wid_overlap=result.overlap is not None,
+            wid_requested=result.requested,
             triple_moments="wid", neural_amplitudes=False,
             top_only=result.top_only,
             sampling_note=note, wid_projected=result.projected,
@@ -588,7 +596,7 @@ class _StudioJobs:
 
     def _start_execution(self, qasm, sim, ck, shots, temp, seed, top, compare,
                          triple_moments=None, *, neural_amplitudes=False, one_shot=False,
-                         wid_top_only=False, wid_estimates=False, wid_jump_only=False):
+                         wid_top_only=False, wid_estimates=False, wid_jump_only=False, wid_bitstrings=None):
         stop = self._stop_amplitudes = threading.Event()
 
         def work() -> None:
@@ -597,7 +605,8 @@ class _StudioJobs:
                 if triple_moments == "wid":
                     try:
                         self._read_wid(qasm, shots, seed, top, top_only=wid_top_only,
-                                       allow_estimates=wid_estimates, jump_only=wid_jump_only, stop=stop)
+                                       allow_estimates=wid_estimates, jump_only=wid_jump_only,
+                                       stop=stop, bitstrings=wid_bitstrings)
                     except InterruptedError:
                         self._post_wid(stop, "exact_stopped", None)
                     except Exception as e:
@@ -1439,6 +1448,11 @@ class SMQLLMGuiApp(_StudioJobs):
         self.wid_jump_only = ttk.Checkbutton(self.wid_options, text="Jump only",
                                              variable=self.var_wid_jump_only, command=self._sampling_changed)
         self.wid_jump_only.grid(row=0, column=3, padx=8)
+        self.var_wid_bits = tk.StringVar()
+        ttk.Label(self.wid_options, text="Amplitudes · q[0] first").grid(row=0, column=4, padx=4)
+        self.wid_bits = ttk.Entry(self.wid_options, textvariable=self.var_wid_bits, width=25)
+        self.wid_bits.grid(row=0, column=5, sticky="ew")
+        self.var_wid_bits.trace_add("write", lambda *_: self._sampling_changed())
         self.wid_early = ttk.Button(self.wid_options, command=self._copy_wid_jump)
         self.wid_early.grid(row=1, column=0, columnspan=3, sticky="ew")
         self.wid_early.grid_remove()
@@ -1716,18 +1730,20 @@ class SMQLLMGuiApp(_StudioJobs):
         mode = tuple(SAMPLING_MODES.values())[self.sampling.current()]
         triple = mode is not None
         wid = mode == "wid"
+        selected = wid and bool(self.var_wid_bits.get().strip())
         self.compare.configure(state="disabled" if self.busy or triple else "normal")
         amps = triple and mode != "exact" and not wid and not self.busy
         if wid:
             self.wid_options.grid()
             self.wid_copy.configure(state="disabled" if self.busy or self._wid_value is None else "normal")
-            self.wid_top.configure(state="disabled" if self.busy else "normal")
+            self.wid_top.configure(state="disabled" if self.busy or selected else "normal")
+            self.wid_bits.configure(state="disabled" if self.busy else "normal")
             self.wid_jump_only.configure(state="disabled" if self.busy else "normal")
-            self.wid_estimates.configure(state="disabled" if self.busy else "normal")
+            self.wid_estimates.configure(state="disabled" if self.busy or selected else "normal")
         else:
             self.wid_options.grid_remove()
         for entry in self.shot_fields:
-            entry.configure(state="disabled" if self.busy else "normal")
+            entry.configure(state="disabled" if self.busy or selected else "normal")
         if wid and self._wid_temp is None:
             self._wid_temp = self.var_temp.get()
             self.var_temp.set("1.0")
@@ -1815,11 +1831,12 @@ class SMQLLMGuiApp(_StudioJobs):
             self._wid_early = None
             self.wid_early.grid_remove()
         qasm = self.text.get("1.0", "end-1c" if wid else "end")
-        if order == "wid" and qasm.lstrip().startswith(("0x", "0X")):
+        words = self.var_wid_bits.get().strip() if wid else ""
+        if wid and (words or qasm.lstrip().startswith(("0x", "0X"))):
             self.ui.bind(self.var_eta.set, "")
             self._set_busy(True, "Reading Wid register…")
             self._start_execution(qasm, None, None, None, None, None, None, False, triple_moments=order,
-                                  wid_jump_only=self.var_wid_jump_only.get())
+                                  wid_jump_only=self.var_wid_jump_only.get(), wid_bitstrings=words or None)
             return
         if self.sim is None and not wid:
             self.init_fresh_model(silent=True)
@@ -2071,7 +2088,9 @@ class SMQLLMGuiApp(_StudioJobs):
                 ),
             )
 
-        if res.get("wid_overlap"):
+        if res.get("wid_requested"):
+            metrics = Message("{:,} qubits · {:,} requested amplitudes · {:.1f} ms", res["n"], len(rows), res["elapsed_ms"])
+        elif res.get("wid_overlap"):
             metrics = Message("{:,} qubits · One overlap · {:.1f} ms", res["n"], res["elapsed_ms"])
         elif res.get("top_only"):
             metrics = Message("{:,} qubits · {:,} ranked states · {:.1f} ms", res["n"], len(rows), res["elapsed_ms"])
