@@ -1337,7 +1337,8 @@ def _cancel_inverses(ops, rounding=0.):
     echo the sum of Frobenius residuals bounds the state error by the
     triangle inequality. Only the approximate sampler allows that budget.
     """
-    if not any(g == "U" for g, _, _ in ops):
+    rotations = {"RX", "RY", "RZ", "P"}
+    if not any(g == "U" or g in rotations for g, _, _ in ops):
         return ops
     live = {}
     on_wire = {}
@@ -1349,14 +1350,20 @@ def _cancel_inverses(ops, rounding=0.):
             prev = stacks[0][-1]
             if live[prev][:2] == op[:2] and all(s and s[-1] == prev for s in stacks):
                 cancel = name in inv
-                if name == "U":
-                    left = gate_1q(name, live[prev][2]).numpy().reshape(2, 2)
-                    right = gate_1q(name, params).numpy().reshape(2, 2)
-                    residual = np.linalg.norm(right @ left - np.eye(2))
-                    cancel = residual <= 32 * np.finfo(float).eps
-                    if not cancel and residual <= rounding:
-                        rounding -= residual
-                        cancel = True
+                if name in rotations:
+                    # Match the actual angles. A 2π spin rotation can change
+                    # the sign even though the measurement probabilities agree.
+                    cancel = params[0] == -live[prev][2][0]
+                elif name == "U":
+                    theta, phi, lam = live[prev][2]
+                    cancel = params == (-theta, -lam, -phi)
+                    if not cancel and rounding:
+                        left = _local_unitary(name, live[prev][2], 2)
+                        right = _local_unitary(name, params, 2)
+                        residual = np.linalg.norm(right @ left - np.eye(2))
+                        if residual <= rounding:
+                            rounding -= residual
+                            cancel = True
                 if cancel:
                     del live[prev]
                     for s in stacks:
@@ -1443,7 +1450,9 @@ def _paired_outputs(n, ops):
         cross = combined.reshape(2, 2, 2, 2).transpose(0, 2, 1, 3).reshape(4, 4)
         row, col = divmod(np.abs(cross).argmax(), 4)
         x, y = cross[:, col], cross[row] / cross[row, col]
-        if np.max(np.abs(cross - np.outer(x, y))) > 32 * np.finfo(float).eps:
+        # A tiny residual can still interfere with later gates. If the product
+        # does not reconstruct the entire update, keep the joint calculation.
+        if not np.array_equal(cross, np.outer(x, y)):
             return None
         states[i] = (x / np.linalg.norm(x)).reshape(2, 2)
         states[j] = (y / np.linalg.norm(y)).reshape(2, 2)
@@ -1605,42 +1614,51 @@ def kickback_amplitudes(circuit, n, budget, finished):
     invocations = circuit.instructions._invocations
     if not invocations or invocations[-1].name != "h" or not any(op.name == "ccx" for op in invocations):
         return None
-    ops = []
-    data = set()
-    for name, qs, _, _ in _gates(circuit):
-        if name in ("H", "X"):
-            data.add(qs[0])
-        elif name not in ("CX", "CCX"):
-            return None
-        ops.append((name, qs))
-    if not ops or ops[-1][0] != "H":
+    ops = [(name, qs, p) for name, qs, p, _ in _gates(circuit)]
+    return _kickback_support(ops, n, budget, finished=finished)
+
+
+def _kickback_support(ops, n, budget, *, finished=None, progress=None):
+    """Keep every data coefficient when the helpers are reversible functions.
+
+    The phase wire must stay in |-> between its preparation and readout.
+    Data rotations can mix coefficients only when all work wires are clean.
+    Otherwise return None and evolve the joint register from the beginning.
+    """
+    if not ops or ops[-1][0] != "H" or not any(g == "CCX" for g, _, _ in ops):
         return None
     phase = ops[-1][1][0]
-    touches = [i for i, (_, qs) in enumerate(ops) if phase in qs]
-    if (len(touches) < 4 or ops[touches[0]] != ("X", (phase,))
-            or ops[touches[1]] != ("H", (phase,))):
+    touches = [i for i, (_, qs, _) in enumerate(ops) if phase in qs]
+    if (len(touches) < 4 or ops[touches[0]][:2] != ("X", (phase,))
+            or ops[touches[1]][:2] != ("H", (phase,))):
         return None
-    data.remove(phase)
+    data = {qs[0] for _, qs, _ in ops if len(qs) == 1} - {phase}
+    if any(len(qs) > 1 and (g not in ("CX", "CCX") or qs[-1] in data
+                            or phase in qs[:-1] or len(set(qs)) != len(qs))
+           for g, qs, _ in ops):
+        return None
     work = sorted(set(range(n)) - data - {phase})
-    # Include the real amplitudes, Boolean functions, output and scratch.
-    if not work or (budget >> len(data)) < 4*n + 512:
+    # Include the Boolean columns, gate temporaries, output, CDF and ranking.
+    if not work or (budget >> len(data)) < 3*n + 96:
         return None
     wires = sorted(data)
     size = 1 << len(wires)
     bits = np.zeros((n, size), dtype=bool)
-    bits[wires] = _bits_for_words(range(size), len(wires)).T
-    amps = np.zeros(size, dtype=float)
+    for j, q in enumerate(wires):
+        bits[q].reshape(-1, 2, size >> (j + 1))[:, 1] = True
+    real = all(g in ("H", "X", "CX", "CCX") for g, _, _ in ops)
+    amps = np.zeros(size, dtype=float if real else complex)
     amps[0] = 1.
-    dirty = False
-    for i, (name, qs) in enumerate(ops[:-1]):
-        if finished.is_set():
+    dirty = odd_h = False
+    for i, (name, qs, params) in enumerate(ops[:-1]):
+        if finished is not None and finished.is_set():
             return None
+        if progress and i % 128 == 0:
+            progress("gates", i, len(ops), 0, 0)
         if i == touches[0] or i == touches[1]:
             continue
         target = qs[-1]
         if name in ("CX", "CCX"):
-            if target in data or phase in qs[:-1] or len(set(qs)) != len(qs):
-                return None
             mask = bits[qs[0]] if name == "CX" else bits[qs[0]] & bits[qs[1]]
             if target == phase:
                 amps[mask] *= -1
@@ -1648,20 +1666,32 @@ def kickback_amplitudes(circuit, n, budget, finished):
                 bits[target] ^= mask
                 dirty = True
             continue
-        if target == phase or (dirty and bits[work].any()):
+        if target == phase or (dirty and any(bits[q].any() for q in work)):
             return None
         dirty = False
         view = amps.reshape(-1, 2, size >> (wires.index(target) + 1))
         a, b = view[:, 0], view[:, 1]
         if name == "X":
             a[:], b[:] = b, a.copy()
+        elif name == "H":
+            # Two Hadamards contribute exactly 1/2. Postpone the unmatched
+            # square root so repeated cancellations retain their signs.
+            a[:], b[:] = a+b, a-b
+            if odd_h:
+                amps *= .5
+            odd_h = not odd_h
         else:
-            a[:], b[:] = (a+b)*np.sqrt(.5), (a-b)*np.sqrt(.5)
-    if bits[work].any():
+            u = _local_unitary(name, params, 2)
+            a[:], b[:] = u[0, 0]*a + u[0, 1]*b, u[1, 0]*a + u[1, 1]*b
+    if any(bits[q].any() for q in work):
         return None
+    if odd_h:
+        amps *= np.sqrt(.5)
     # H|-> = |1>. The removed reversible suffix still acts on this bit.
     bits[phase] = True
     live = amps != 0
+    if live.all():
+        return bits.T.astype(np.uint8), amps.astype(complex, copy=False)
     return bits[:, live].T.astype(np.uint8), amps[live].astype(complex)
 
 
@@ -1703,6 +1733,16 @@ class _OracleGroup:
                           and (row_bytes >> n) >= np.dtype(dt).itemsize), None)
         pack_at = _row_threshold(n) if precision else None
         self.basis = None
+        # A compute/uncompute block can temporarily put a work wire or
+        # the phase target into another basis. Prove the full inverse on
+        # every operand before deciding which wires need independent amplitudes.
+        if ops and ops[-1][0] == "H" and any(g == "CCX" for g, _, _ in ops):
+            ops = _cancel_inverses(ops)
+        support = _kickback_support(ops, n, row_bytes, progress=progress)
+        if support is not None:
+            self.words, self.amplitudes = support
+            self.cdf = np.cumsum(np.abs(self.amplitudes)**2)
+            return
         ops = _oracle_program(ops, n)
         prefix, tail = _final_rotations(ops, n)
         for idx, (name, qs, params) in enumerate((*prefix, *tail)):
@@ -1814,5 +1854,8 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
                 allow_estimates=allow_estimates, progress=progress)
             if isinstance(group.basis, _CoherentRows):
                 row_bytes -= group.basis.rows.nbytes
+            elif group.basis is None:
+                row_bytes = max(0, row_bytes - group.words.nbytes - group.amplitudes.nbytes
+                                - group.cdf.nbytes)
         factors.append((wires, leaders[key]))
     return factors
