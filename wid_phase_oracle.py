@@ -243,7 +243,7 @@ class _LayeredPhaseReadout(_DecisionCounts):
         if not np.isclose(mass.sum(), 1., rtol=1e-10, atol=0.):
             raise FloatingPointError("Invalid Wid phase-class probability")
         self.cdf = mass.ravel().cumsum()
-        self.values *= sqrt(2.**-(width % 2)) / (1 << (width//2))
+        self.values *= 2.**(-width/2)
         self.nbytes = (sum(a.nbytes for a in (self.values, self.cdf, self.sizes,
                        self.codes, self.marked_classes)) + small*(256 + width//8))
 
@@ -261,8 +261,8 @@ class _LayeredPhaseReadout(_DecisionCounts):
 
     def _evolve(self, histories, fractions, progress):
         # Coefficients are relative to the uniform amplitude. Oracle X gates
-        # change only |-> signs. The diffuser reflects that sector about zero
-        # after subtracting twice its mean and acts as identity on |+>.
+        # change only |-> signs. The diffuser subtracts twice the weighted
+        # mean in that sector and acts as identity on |+>.
         values = np.zeros((2, len(self.codes)), complex)
         values[1] = 1.
         digits = []

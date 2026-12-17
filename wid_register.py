@@ -241,7 +241,10 @@ class WidOracle:
         if coupled is not None and not shots:
             value = _readout(factors, gates, n, 0, 0, min(top, WID_LEADERS),
                              self.input_bits // 8, address)
-        elif allow_estimates:
+        elif allow_estimates or (not shots and any(group.phase_readout is not None
+                                                   for _, group in factors)):
+            # A proven phase oracle already has the global leaders. Compact
+            # runs can use them even if no shot happened to hit those words.
             value = _seeded_record(factors, gates, n, shots, seed, top, draws,
                                    self.input_bits // 8, address, packed_digits=coupled is not None)
         else:
