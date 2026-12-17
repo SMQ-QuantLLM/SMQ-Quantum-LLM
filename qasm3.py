@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import operator
+from copy import deepcopy
+from functools import lru_cache
 
 try:
     from openqasm3 import ast as ast3
@@ -311,11 +313,22 @@ class _Compiler:
                 _error(node, f"unsupported {type(node).__name__} in a static circuit")
 
 
-def parse_static(text):
+@lru_cache(maxsize=1)
+def _compile(text):
+    """Share the last gate stream between Studio preview, Wid and its clock."""
     try:
         program = parse(text)
     except QASM3ParsingError as exc:
-        raise ValueError(f"Invalid OpenQASM 3 syntax {exc}") from exc
+        # Some ANTLR errors have no message, but retain the offending token.
+        errors = getattr(exc.__cause__, "args", ())
+        token = getattr(errors[0], "offendingToken", None) if errors else None
+        if token is not None:
+            detail = f"line {token.line}, column {token.column + 1} near {token.text!r}"
+            if token.text == "OPENQASM":
+                detail += ". Found a second program header. Run one program at a time."
+        else:
+            detail = str(exc)
+        raise ValueError(f"Invalid OpenQASM 3 syntax {detail}".rstrip()) from exc
     if program.version not in ("3", "3.0"):
         raise ValueError(f"Unsupported OpenQASM version {program.version}")
     compiler = _Compiler()
@@ -329,6 +342,13 @@ def parse_static(text):
     costs = _validate_gate_registry(registry)
     total = sum(costs[op.name] if op.name in costs else _primitive_leaf_cost(op.name, len(op.params))
                 for op in compiler.calls)
-    qc, n = _assemble(compiler.calls, registry, total, compiler.qregs, compiler.cregs, False, "3.0")
-    qc.qasm_measurements = tuple(compiler.measurements)
+    return (tuple(compiler.calls), registry, total, compiler.qregs, compiler.cregs,
+            tuple(compiler.measurements))
+
+
+def parse_static(text):
+    # Every caller owns its mutable circuit, registry and appended instructions.
+    calls, registry, total, qregs, cregs, measurements = _compile(text)
+    qc, n = _assemble(calls, deepcopy(registry), total, qregs.copy(), cregs.copy(), False, "3.0")
+    qc.qasm_measurements = measurements
     return qc, n
