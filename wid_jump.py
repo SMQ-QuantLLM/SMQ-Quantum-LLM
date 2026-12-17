@@ -1968,10 +1968,15 @@ class _OracleGroup:
     """A group sampler. Leading outputs are chosen only after the joint draw."""
 
     @classmethod
-    def from_chain(cls, chain):
+    def from_stream(cls, basis, *, projected=False):
         group = cls.__new__(cls)
-        group.basis, group.phase_readout = chain, None
-        group.projected = group.uniform_h = False
+        group.basis, group.phase_readout = basis, None
+        group.projected, group.uniform_h = projected, False
+        return group
+
+    @classmethod
+    def from_chain(cls, chain):
+        group = cls.from_stream(chain)
         if chain.ranked is not None:
             group.words, group.amplitudes = chain.ranked
         return group

@@ -323,3 +323,121 @@ def full_readout(n, ops, budget, progress):
     if stages is not None:
         return _ActiveRows(n, stages, available, progress)
     return _StreamedRows(n, ops, capacity, progress)
+
+
+class _ReplayRows(_StreamedRows):
+    """Exact blocks from a restartable source, without a gate or history list.
+
+    A pass follows one compatible sequence of changes on the external wires.
+    Only the resident state, the coherent accumulator and a mixed-radix cursor
+    survive between gates. The cursor records choices at branching gates only.
+    """
+
+    def __init__(self, n, operations, budget, progress):
+        self.n, self.operations, self.progress = n, operations, progress
+        self.width = min(n, (_stream_window(budget) // 16).bit_length() - 1)
+        changes = [0] * n
+        self.last = [-1] * n
+        for i, (name, wires, params) in enumerate(operations()):
+            if progress and i % 256 == 0:
+                progress("gates", i, 0, i, 0)
+            changed = 0
+            for code, column in enumerate(_matrix(name, params, len(wires))[0]):
+                for dest, _, _ in column:
+                    changed |= code ^ dest
+            for j in _positions(changed):
+                q = wires[-1-j]
+                self.last[q] = i
+                changes[q] += 1
+        # Slicing a rarely changed wire creates fewer independent histories.
+        high = sorted(range(n), key=changes.__getitem__)[:n-self.width]
+        self.fixed = {q: i for i, q in enumerate(reversed(high))}
+        low = [q for q in range(n) if q not in self.fixed]
+        self.local = {q: i for i, q in enumerate(low)}
+        self.order = high + low
+        self.variable = sum(changes[q] > 0 for q in high)
+
+    def _blocks(self):
+        # The other external wires always read zero.
+        for word in range(1 << self.variable):
+            yield word, self._block(word)
+
+    def _block(self, word):
+        width = self.width
+        total = np.zeros(1 << width, complex)
+        if word >> self.variable:
+            return total
+        table = np.empty((2,)*width, complex)
+        cursor = 0
+        while True:
+            table.fill(0)
+            table.flat[0] = 1.
+            external = prefix = 0
+            stride = 1
+            successor = None
+            run = []
+            for i, op in enumerate(self.operations()):
+                if self.progress and i % 256 == 0:
+                    self.progress("blocks", word, self.variable, i, 0)
+                name, wires, params = op
+                if all(q in self.local for q in wires):
+                    run.append((name, tuple(self.local[q] for q in wires), params))
+                    if len(run) == 64:
+                        _mix_rows(table[None], run, width)
+                        run.clear()
+                    continue
+
+                mask, axes, blocks = _sliced_gate(op, self.fixed, self.local)
+                done = sum(1 << self.fixed[q] for q in wires
+                           if q in self.fixed and self.last[q] <= i)
+                src = external & mask
+                choices = [(dst, entries[src]) for dst, entries in blocks.items()
+                           if src in entries and not ((dst ^ word) & done)]
+                if not choices:
+                    break
+                # Remember the deepest unvisited sibling. A replay selects
+                # the same prefix, then that sibling, then first children.
+                cursor, choice = divmod(cursor, len(choices))
+                if choice + 1 < len(choices):
+                    successor = prefix + (choice + 1) * stride
+                prefix += choice * stride
+                stride *= len(choices)
+                dst, matrix = choices[choice]
+                external = (external & ~mask) | dst
+                _mix_rows(table[None], run, width)
+                run.clear()
+                if axes:
+                    front = np.moveaxis(table, axes, range(len(axes)))
+                    front[:] = (matrix @ front.reshape(len(matrix), -1)).reshape(front.shape)
+                else:
+                    table *= matrix[0, 0]
+            else:
+                if external == word:
+                    _mix_rows(table[None], run, width)
+                    total += table.ravel()
+            if successor is None:
+                return total
+            cursor = successor
+
+    def coefficients(self, bits):
+        """Visit only blocks that contain a requested word."""
+        groups = {}
+        result = np.empty(len(bits), complex)
+        for i, row in enumerate(np.packbits(bits[:, self.order], axis=1)):
+            word = int.from_bytes(row, "big") >> (-self.n % 8)
+            high, low = divmod(word, 1 << self.width)
+            groups.setdefault(high, []).append((i, low))
+        for high, entries in groups.items():
+            values = self._block(high)
+            for i, low in entries:
+                result[i] = values[low]
+            del values
+        return result
+
+    def items(self):
+        for high, values in self._blocks():
+            for low in np.flatnonzero(values):
+                index = (high << self.width) | int(low)
+                word = sum(((index >> j) & 1) << (self.n - q - 1)
+                           for j, q in enumerate(reversed(self.order)))
+                yield word, values[low]

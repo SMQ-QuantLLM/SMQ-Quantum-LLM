@@ -76,10 +76,6 @@ class _DirectRanking:
     register: int
 
 
-class _StreamStateTooLarge(ValueError):
-    """The live state, independent of the total number of gates, did not fit."""
-
-
 def _qasm2_width(text):
     declarations = re.findall(r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", text)
     if not declarations or any(int(size) == 0 for size in declarations):
@@ -443,7 +439,7 @@ class WidOracle:
                 reason = None
                 try:
                     position = next(invocation)
-                except (QASMExpansionError, _StreamStateTooLarge) as exc:
+                except QASMExpansionError as exc:
                     if not jump_only or clock is None:
                         raise
                     # The address has already been published. Keep the same
@@ -731,7 +727,9 @@ class _ComponentDigits:
     uniform_h = False
 
     def items(self):
-        if hasattr(self.state, "coefficients"):
+        if hasattr(self.state, "_blocks"):
+            yield from self.state.items()
+        elif hasattr(self.state, "coefficients"):
             from .wid_jump import _bits_for_words
             for word in range(1 << self.width):
                 amp, = self.state.coefficients(_bits_for_words([word], self.width))
@@ -911,15 +909,17 @@ def _oversized_readout(text, size_mib, progress, *, estimates=False, lookup=Fals
         if lookup:
             return n, [(tuple(range(n)), Counter(state))]
         keys = sorted(state)
-        group = _OracleGroup.from_state((1.,))
+        group = _OracleGroup.from_stream(None)
         group._distribution(keys, n, np.array([state[k] for k in keys]))
     elif estimates:
-        group = _OracleGroup.from_state((1.,))
-        group.projected = True
-        group.basis = streamed_paths(n, operations, progress, fallback=True)
+        population = streamed_paths(n, operations, progress, fallback=True)
+        group = _OracleGroup.from_stream(population, projected=True)
     else:
-        raise _StreamStateTooLarge(
-            "Wid streamed the gates but the live quantum state exceeded the workspace.")
+        from .wid_interference import _ReplayRows
+        blocks = _ReplayRows(n, operations, size_mib << 20, progress)
+        if lookup:
+            return n, [(tuple(range(n)), blocks)]
+        group = _OracleGroup.from_stream(blocks)
     return n, [(tuple(range(n)), group)]
 
 
