@@ -4,6 +4,44 @@ Apache 2.0
 
 In the latest version there is a cursed option called "Wid Jump", Wid Jump allows you to obtain the top 16 Amplitudes before the Oracle even finishes calculating them.
 
+The biggest problem with simulating quantum computers on classical hardware is exponential scaling.
+
+A traditional statevector simulator needs to track 2n complex amplitudes. 
+
+At 60 qubits, that's over a quintillion amplitudes! Requiring approximately 16 exabytes of memory using double precision.
+
+Wid begins by encoding a quantum circuit into a single integer register. 
+
+It uses a reversible mathematical operation based on powers of three and modular arithmetic.
+
+Because three is invertible modulo powers of two, the register can move forward or backward through its mathematical sequence without visiting every intermediate position.
+
+A modular inverse allows multiple interfering contributions to be recovered through a single arithmetic operation.
+
+Each successive term represents additional transitions through the encoded system. Positive, negative and complex contributions combine to produce quantum interference.
+
+Wid's oracle identifies mathematical relationships between quantum states that allow entire groups of amplitudes, to be represented collectively.
+
+Imagine a billion possible outcomes that fall into a few thousand groups with identical mathematical behavior. 
+
+Wid can evolve those groups together while preserving their interference.
+
+The final results, including amplitudes and measurement outcomes, are then stored in a single readable integer.
+
+With Wid Step, I encode the calculation into a mathematical register whose positions are reversibly connected.
+
+Because the register is cyclic, stepping backward once from its starting position takes me to the final position in its mathematical cycle.
+
+Think of a clock. If you're standing at midnight and want to reach 11:59, you can either travel forward through the entire day or simply move backward one minute.
+
+I can then extract the relevant information from the resulting integer.
+
+While the oracle is still working, Wid then recovers the amplitudes through this alternative mathematical representation and does publish them before the oracle completes its ordinary readout! LOL
+
+From the user's perspective, it resembles skipping to the last page of a book while someone else is still reading the first chapter.
+
+It's a form of computational fast-forwarding through a reversible mathematical space.
+
 # SMQ-Quantum-LLM
 
 <img width="1904" height="1011" alt="image" src="https://github.com/user-attachments/assets/f97966d4-f1b2-4ed6-975c-255a16a46bd6" />
