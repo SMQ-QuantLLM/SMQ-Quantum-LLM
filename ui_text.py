@@ -39,6 +39,7 @@ ZH_CN = {
     "Save QASM as…  ·  Ctrl+S": "QASM 另存为…  ·  Ctrl+S",
     "Clear editor  ·  Undo with Ctrl+Z": "清空编辑器  ·  按 Ctrl+Z 撤销",
     "Preset circuit": "预设电路",
+    "Bell Pair (OpenQASM 3)": "贝尔对（OpenQASM 3）",
     "Bell Pair (2Q)": "贝尔对（2 量子比特）",
     "GHZ State (4Q)": "GHZ 态（4 量子比特）",
     "GHZ Phase Interferometer (4Q)": "GHZ 相位干涉仪（4 量子比特）",
@@ -48,7 +49,7 @@ ZH_CN = {
     "Validate": "验证",
     "Validate QASM  ·  Ctrl+Shift+Enter": "验证 QASM  ·  Ctrl+Shift+Enter",
     "Find in circuit   ·   Enter for next   ·   Esc to close": "查找   ·   回车查找下一项   ·   Esc 关闭",
-    "OpenQASM 2.0 source": "OpenQASM 2.0 源代码",
+    "OpenQASM source": "OpenQASM 源代码",
     "Ln {}, Col {}": "第 {} 行，第 {} 列",
     "No match in this circuit.": "在此电路中未找到匹配项。",
     "Custom circuit": "自定义电路",
@@ -217,7 +218,7 @@ ZH_CN = {
     "Cancel": "取消",
     "Open circuit": "打开电路",
     "Save circuit as": "电路另存为",
-    "OpenQASM (*.qasm);;All files (*)": "OpenQASM (*.qasm);;所有文件 (*)",
+    "OpenQASM (*.qasm *.qasm3);;All files (*)": "OpenQASM (*.qasm *.qasm3);;所有文件 (*)",
     "Cannot open circuit": "无法打开电路",
     "Cannot save circuit": "无法保存电路",
     "Checking OpenQASM…": "正在检查 OpenQASM…",
@@ -228,8 +229,8 @@ ZH_CN = {
     "Empty circuit": "电路为空",
     "{:,} qubit{}   ·   {:,} gate{}": "{0:,} 个量子比特   ·   {2:,} 个量子门",
     "{:,}q  ·  {} of {:,} gates": "{:,} 个量子比特  ·  显示 {} / {:,} 个量子门",
-    "Valid OpenQASM 2.0   ·   {:,} qubits   ·   {:,} primitive gates   ·   {:,} macros":
-        "OpenQASM 2.0 验证通过   ·   {:,} 个量子比特   ·   {:,} 个基本门   ·   {:,} 个宏",
+    "Valid OpenQASM {}   ·   {:,} qubits   ·   {:,} primitive gates   ·   {:,} macros":
+        "OpenQASM {} 验证通过   ·   {:,} 个量子比特   ·   {:,} 个基本门   ·   {:,} 个宏",
     "Checkpoint not found. Using an untrained model.": "未找到检查点，已使用未训练的模型。",
     "Untrained model ready. Load a checkpoint or use Quick train.": "未训练的模型已就绪。请加载检查点或使用快速训练。",
     "Ready to run": "可以运行",
@@ -307,7 +308,7 @@ ZH_CN = {
     # Worker messages. The English representation is also used for CSV exports.
     "Building 160 teacher circuits (2-6 qubits) for quick training ...": "正在为快速训练生成 160 个参考电路（2–6 个量子比特）…",
     "Quick Train ep {}/{} CE={:.3f}": "快速训练 第 {}/{} 轮 交叉熵={:.3f}",
-    "Parsing OpenQASM 2.0 ...": "正在解析 OpenQASM 2.0…",
+    "Parsing OpenQASM ...": "正在解析 OpenQASM…",
     "outside trained range ({}q, {}g)": "超出训练范围（{} 个量子比特，{} 个量子门）",
     "Triple used ideal phase cancellation. Estimated upper bound on off-target probability before neural readout is {:.6g}.":
         "Triple 使用了理想相位抵消。神经网络读出前，非目标态的概率上限估计为 {:.6g}。",
@@ -374,7 +375,7 @@ ZH_CN = {
     "▶ Evolve & Compute Amplitudes": "▶ 演化并计算振幅",
     "▶ Sample & Show Amplitudes": "▶ 采样并显示振幅",
     "Export CSV...": "导出 CSV…",
-    "OpenQASM 2.0 Circuit": "OpenQASM 2.0 电路",
+    "OpenQASM Circuit": "OpenQASM 电路",
     "Preset:": "预设",
     "Open .qasm...": "打开 .qasm…",
     "Save .qasm...": "保存 .qasm…",
@@ -397,12 +398,12 @@ ZH_CN = {
     "Select SMQLLM Checkpoint": "选择 SMQLLM 检查点",
     "PyTorch checkpoint": "PyTorch 检查点",
     "All files": "所有文件",
-    "Open OpenQASM 2.0 File": "打开 OpenQASM 2.0 文件",
-    "Save OpenQASM 2.0 File": "保存 OpenQASM 2.0 文件",
+    "Open OpenQASM File": "打开 OpenQASM 文件",
+    "Save OpenQASM File": "保存 OpenQASM 文件",
     "Saved QASM to {}": "已将 QASM 保存到 {}",
     "Cannot read file": "无法读取文件",
-    "Valid OpenQASM 2.0: {} qubit(s), {} custom macro(s), {:,} primitive gate(s).":
-        "OpenQASM 2.0 验证通过，共 {} 个量子比特、{} 个自定义宏、{:,} 个基本门。",
+    "Valid OpenQASM {}: {} qubit(s), {} custom macro(s), {:,} primitive gate(s).":
+        "OpenQASM {} 验证通过，共 {} 个量子比特、{} 个自定义宏、{:,} 个基本门。",
     "QASM Validation Error": "QASM 验证错误",
     "Active Neural Model: {:,} params (d={}, branches={}) | O(log G) Parallel Scan | device: {}":
         "当前神经网络模型有 {:,} 个参数（维度 {}，分支数 {}） | O(log G) 并行扫描 | 设备 {}",

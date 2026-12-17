@@ -18,7 +18,8 @@ from zlib import crc32
 import numpy as np
 
 from .evaluation import _counts_from_bits
-from .qasm import _LazyInstructions, _primitive_leaf_cost, _strip_qasm_comments, circuit_from_qasm
+from .qasm import (_LazyInstructions, _is_qasm3, _primitive_leaf_cost, _strip_qasm_comments,
+                   circuit_from_qasm)
 from .wid_field import advance
 from .wid_precision import (PROMOTE, SCALE_BITS, WIDE_BYTES, Product, amplitudes,
                             coefficient_layout, decode_coefficients, encode_coefficients,
@@ -152,11 +153,16 @@ class WidOracle:
 
         source = self.at_tick(0).register
         qasm, shots, _, top, _ = _request(source)
-        declarations = re.findall(
-            r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", _strip_qasm_comments(qasm))
-        n = sum(map(int, declarations))
-        if not n or any(int(size) == 0 for size in declarations):
-            raise ValueError("Expected positive qreg widths")
+        if _is_qasm3(qasm):
+            # Scalar declarations and constant widths need the same resolution
+            # as the execution path. Never infer them from a qreg pattern.
+            _, n = circuit_from_qasm(qasm)
+        else:
+            declarations = re.findall(
+                r"\bqreg\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*;", _strip_qasm_comments(qasm))
+            n = sum(map(int, declarations))
+            if not n or any(int(size) == 0 for size in declarations):
+                raise ValueError("Expected positive qreg widths")
         # Coupled leaders can include a word even if a short run never draws it.
         slots = min(top, WID_LEADERS)
         if n < slots.bit_length():
@@ -234,6 +240,7 @@ class WidOracle:
         if coupled is None:
             factors = leader_factors(circuit, budget=budget, seed=seed,
                                      allow_estimates=allow_estimates, progress=progress,
+                                     rank_only=allow_estimates and not shots,
                                      on_calculating=launch if start_clock and clock is None else None)
             # Only the final archive needs the coordinate. Defer the lookup
             # until the amplitudes, shots and ranking have been computed.

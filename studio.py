@@ -358,7 +358,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         box.addWidget(self.editor, 1)
         box.addWidget(line())
         foot = layout(pad=(15, 10, 15, 11), gap=10)
-        self.syntax = label("OpenQASM 2.0", "key")
+        self.syntax = label("OpenQASM 2 / 3", "key")
         self.syntax.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
         self.cursor_info = label("Ln 1, Col 1", "hint")
         foot.addWidget(self.syntax, 1)
@@ -788,7 +788,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         if self.busy or not self._can_replace():
             return
         path, _ = W.QFileDialog.getOpenFileName(
-            self, self.ui("Open circuit"), "", self.ui("OpenQASM (*.qasm);;All files (*)")
+            self, self.ui("Open circuit"), "", self.ui("OpenQASM (*.qasm *.qasm3);;All files (*)")
         )
         if path:
             self._read(path)
@@ -802,7 +802,7 @@ class Studio(W.QMainWindow, _StudioJobs):
 
     def save_qasm(self):
         path, _ = W.QFileDialog.getSaveFileName(
-            self, self.ui("Save circuit as"), self.file or "circuit.qasm", self.ui("OpenQASM (*.qasm);;All files (*)")
+            self, self.ui("Save circuit as"), self.file or "circuit.qasm", self.ui("OpenQASM (*.qasm *.qasm3);;All files (*)")
         )
         if not path:
             return False
@@ -845,7 +845,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             try:
                 qc, n = circuit_from_qasm(text)
                 ops = list(islice(qc.instructions, 256))
-                data = (n, qc.primitive_count, len(qc.gate_definitions), ops)
+                data = (qc.qasm_version, n, qc.primitive_count, len(qc.gate_definitions), ops)
                 events.put(("preview", (revision, data, None)))
             # Always release the pending preview, even if lazy expansion fails.
             except Exception as exc:  # noqa: BLE001
@@ -863,7 +863,7 @@ class Studio(W.QMainWindow, _StudioJobs):
         self.preview_requested = False
         if error is not None:
             empty = not self.editor.toPlainText().strip()
-            self.ui.bind(self.syntax.setText, "OpenQASM 2.0" if empty else "Check circuit syntax")
+            self.ui.bind(self.syntax.setText, "OpenQASM 2 / 3" if empty else "Check circuit syntax")
             self.syntax.setStyleSheet(f"color:{SUB if empty else RED}")
             self.ui.bind(self.syntax.setToolTip, error)
             self.ui.bind(self.circuit_stats.setText, "")
@@ -880,7 +880,7 @@ class Studio(W.QMainWindow, _StudioJobs):
             if not self.busy:
                 self._status("Empty circuit" if empty else error, GOLD)
             return
-        n, gates, macros, ops = data
+        version, n, gates, macros, ops = data
         self.diagram.display(n, ops)
         summary = Message("{:,} qubit{}   ·   {:,} gate{}", n, "s" if n != 1 else "",
                           gates, "s" if gates != 1 else "")
@@ -888,10 +888,10 @@ class Studio(W.QMainWindow, _StudioJobs):
             summary = Message("{:,}q  ·  {} of {:,} gates", n, len(ops), gates)
         self.ui.bind(self.circuit_stats.setText, summary)
         self.ui.bind(self.circuit_stats.setToolTip, summary)
-        self.ui.bind(self.syntax.setText, "✓  OpenQASM 2.0")
+        self.ui.bind(self.syntax.setText, f"✓  OpenQASM {version}")
         self.syntax.setStyleSheet(f"color:{MINT}")
-        valid = Message("Valid OpenQASM 2.0   ·   {:,} qubits   ·   {:,} primitive gates   ·   {:,} macros",
-                        n, gates, macros)
+        valid = Message("Valid OpenQASM {}   ·   {:,} qubits   ·   {:,} primitive gates   ·   {:,} macros",
+                        version, n, gates, macros)
         self.ui.bind(self.syntax.setToolTip, valid)
         if not self.busy:
             if requested:

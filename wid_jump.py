@@ -741,12 +741,18 @@ def _sparse_program_fits(layouts, refs):
         # Count repeated groups separately. Permutations and diagonal gates
         # preserve the bound, and coincident destinations can only lower it.
         local = 1
-        threshold = _row_threshold(len(wires))
+        # Count reachable basis words, not paths. Many mixing gates may
+        # contribute to the same word, even when section tags are enormous.
+        capacity = 1 << len(wires)
         for section in layouts[index].sections:
             for _, _, columns in section.gates:
-                local *= max(map(len, columns))
-                if local >= threshold or bound * local > _WORKING_TERMS:
+                local = min(capacity, local * max(map(len, columns)))
+                if bound * local > _WORKING_TERMS:
                     return False
+                if local == capacity:
+                    break
+            if local == capacity:
+                break
         bound *= local
     return True
 
@@ -1839,7 +1845,8 @@ def _seeded_program(ops, n):
 class _OracleGroup:
     """A group sampler. Leading outputs are chosen only after the joint draw."""
 
-    def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None):
+    def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None,
+                 rank_only=False):
         state = {0: (1, 0)}
         self.uniform_h = _uniform_h(ops)
         self.projected = False
@@ -1851,6 +1858,10 @@ class _OracleGroup:
                           if (dt is np.complex128 or allow_estimates)
                           and (row_bytes >> n) >= np.dtype(dt).itemsize), None)
         pack_at = _row_threshold(n) if precision else None
+        if rank_only and n < _WORKING_TERMS.bit_length():
+            # Retain the complete support for direct ranking. Switching to
+            # conditional row draws here would make the winners seed-dependent.
+            pack_at = _WORKING_TERMS + 1
         self.basis = None
         self.phase_readout = None
         support = _kickback_support(ops, n, row_bytes, progress=progress)
@@ -1959,7 +1970,7 @@ class _OracleGroup:
 
 
 def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progress=None,
-                   on_calculating=None):
+                   on_calculating=None, rank_only=False):
     """Use the same CZ cancellation and wire groups for both readout modes."""
     groups = _groups(circuit, None, None, ranked=True)
     if on_calculating is not None:
@@ -1975,7 +1986,7 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
         if key not in leaders:
             group = leaders[key] = _OracleGroup(
                 ops, row_bytes, seed=seed, budget=budget,
-                allow_estimates=allow_estimates, progress=progress)
+                allow_estimates=allow_estimates, progress=progress, rank_only=rank_only)
             if isinstance(group.basis, _CoherentRows):
                 row_bytes -= group.basis.rows.nbytes
             elif group.phase_readout is not None:

@@ -269,13 +269,16 @@ class Switch(W.QCheckBox):
 
 
 class QasmSyntax(QSyntaxHighlighter):
-    _tokens = re.compile(r'//.*|/\*.*?\*/|"[^"]*"|\b[\w.]+\b|->')
+    _tokens = re.compile(r'//.*|/\*.*?\*/|"[^"]*"|\b[\w.]+\b|->|[@=]')
     _keywords = frozenset(
         {
             "openqasm",
             "include",
             "qreg",
             "creg",
+            "qubit", "bit", "const", "let", "for", "in", "output",
+            "uint", "int", "float", "angle", "sizeof",
+            "ctrl", "negctrl", "inv", "pow", "gphase",
             "if",
             "measure",
             "gate",
@@ -301,7 +304,7 @@ class QasmSyntax(QSyntaxHighlighter):
                 tint = LILAC
             elif token in self._gates:
                 tint = MINT
-            elif token == "->":
+            elif token in ("->", "=", "@"):
                 tint = BLUE
             else:
                 continue
@@ -334,7 +337,7 @@ class Editor(W.QPlainTextEdit):
         super().__init__()
         self.setLineWrapMode(self.NoWrap)
         self.setTabStopDistance(34)
-        self.setAccessibleName("OpenQASM 2.0 source")
+        self.setAccessibleName("OpenQASM source")
         self.highlighter = QasmSyntax(self.document())
         self.gutter = Gutter(self)
         self.blockCountChanged.connect(self._align)

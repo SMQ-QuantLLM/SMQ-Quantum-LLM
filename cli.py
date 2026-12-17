@@ -421,7 +421,7 @@ def main() -> None:
     add_gate_stream_args(d)
     d.set_defaults(func=cmd_demo)
 
-    q = sub.add_parser("qasm", help="execute an OpenQASM 2.0 file with the LLM simulator")
+    q = sub.add_parser("qasm", help="execute an OpenQASM 2 or 3 file with the LLM simulator")
     q.add_argument("--checkpoint", default=None)
     q.add_argument("--file", required=True)
     q.add_argument(
@@ -454,7 +454,7 @@ def main() -> None:
 
     g = sub.add_parser("gui", help="launch the Hue-160° OpenQASM & amplitude inspector GUI")
     g.add_argument("--checkpoint", default=None, help="optional path to .pt checkpoint")
-    g.add_argument("--qasm", default=None, help="optional path to .qasm file")
+    g.add_argument("--qasm", default=None, help="optional path to .qasm or .qasm3 file")
 
     def cmd_gui(args):
         from .gui import launch_gui

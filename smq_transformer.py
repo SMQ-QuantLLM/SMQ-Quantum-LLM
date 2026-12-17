@@ -25,7 +25,7 @@ Supported Operations & APIs:
       - ``inner_product`` / ``fidelity``
       - ``entanglement_entropy`` / ``reduced_density_matrix_1q``
       - ``attention_state`` (running KV state), ``amplitudes`` (batched read-out)
-      - OpenQASM 2.0 import (``QuantumCircuit.from_qasm``) & export (``to_qasm``)
+      - OpenQASM 2.0 and static 3.0 import (``QuantumCircuit.from_qasm``) & export (``to_qasm``)
 """
 
 from __future__ import annotations
@@ -488,13 +488,29 @@ class QuantumCircuit:
 
     @classmethod
     def from_qasm(cls, qasm_src: str) -> QuantumCircuit:
-        """Import OpenQASM 2.0, including nested user-defined gate macros.
+        """Import OpenQASM 2.0 and static 3.0, including nested user-defined gate macros.
 
         Gate macros are stored as compact templates and expanded lazily during
         simulation. This avoids allocating millions of Python Instruction
         objects for arithmetic circuits built from repeated gate definitions.
         Multiple qreg/creg declarations are flattened with stable offsets.
         """
+        if re.search(r"\bOPENQASM\s+3\b", qasm_src):
+            # Reuse the engine compiler, including for direct script launches.
+            if __package__:
+                from . import qasm
+            else:
+                from importlib import import_module
+                from _smq_bootstrap import local_package
+                qasm = import_module(local_package(__file__) + ".qasm")
+            if qasm._is_qasm3(qasm_src):
+                parsed, n = qasm.circuit_from_qasm(qasm_src)
+                circuit = cls(n, parsed.qasm_n_cbits or n)
+                circuit.instructions = parsed.instructions
+                for wire, bit in parsed.qasm_measurements:
+                    circuit.measure(wire, bit)
+                return circuit
+
         source = re.sub(r"//[^\n]*", "", qasm_src)
         gate_defs: dict[str, tuple[tuple[str, ...], tuple[tuple[str, tuple[float, ...], tuple[str, ...]], ...]]] = {}
 
@@ -2210,7 +2226,7 @@ def run_self_test() -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="SMQ Quantum Transformer")
     ap.add_argument("--self-test", action="store_true", help="Run verification suite")
-    ap.add_argument("--qasm", type=str, default=None, help="Path to an OpenQASM 2.0 file to execute")
+    ap.add_argument("--qasm", type=str, default=None, help="Path to an OpenQASM 2 or 3 file to execute")
     ap.add_argument("--shots", type=int, default=1024, help="Number of measurement shots")
     ap.add_argument("--max-bond-dim", type=int, default=10_000, help="Maximum MPS bond dimension chi")
     ap.add_argument("--parse-only", action="store_true", help="Parse QASM and report circuit/macro counts without simulating")

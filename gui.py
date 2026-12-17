@@ -106,6 +106,14 @@ h q[0];
 cx q[0],q[1];
 measure q -> c;
 """,
+    "Bell Pair (OpenQASM 3)": """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[2] q;
+bit[2] c;
+h q[0];
+ctrl @ x q[0], q[1];
+c = measure q;
+""",
     "GHZ State (4Q)": """OPENQASM 2.0;
 include "qelib1.inc";
 qreg q[4];
@@ -548,7 +556,7 @@ class _StudioJobs:
                         self._post_wid(stop, "error", msg)
                     return
                 t0 = time.perf_counter()
-                self.q.put(("status", "Parsing OpenQASM 2.0 ..."))
+                self.q.put(("status", "Parsing OpenQASM ..."))
                 current_gate = [""]
                 last_gate = [0.0]
                 evolve_t0 = [time.perf_counter()]
@@ -1416,11 +1424,11 @@ class SMQLLMGuiApp(_StudioJobs):
             anchor="e",
         ).pack(side="right")
 
-        # Main Horizontal Split: Left = OpenQASM 2.0 Editor, Right = Amplitudes Table + Canvas
+        # Main Horizontal Split: Left = OpenQASM Editor, Right = Amplitudes Table + Canvas
         panes = ttk.PanedWindow(self.root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=10, pady=4)
 
-        left = ttk.LabelFrame(panes, text="OpenQASM 2.0 Circuit")
+        left = ttk.LabelFrame(panes, text="OpenQASM Circuit")
         bar = ttk.Frame(left)
         bar.pack(fill="x", padx=2, pady=2)
         ttk.Label(bar, text="Preset:").pack(side="left", padx=(4, 2))
@@ -1592,17 +1600,17 @@ class SMQLLMGuiApp(_StudioJobs):
 
     def _open_qasm(self) -> None:
         p = filedialog.askopenfilename(
-            title=self.ui("Open OpenQASM 2.0 File"),
-            filetypes=[("OpenQASM", "*.qasm"), (self.ui("All files"), "*.*")],
+            title=self.ui("Open OpenQASM File"),
+            filetypes=[("OpenQASM", "*.qasm *.qasm3"), (self.ui("All files"), "*.*")],
         )
         if p:
             self._read_qasm_file(p)
 
     def _save_qasm(self) -> None:
         p = filedialog.asksaveasfilename(
-            title=self.ui("Save OpenQASM 2.0 File"),
+            title=self.ui("Save OpenQASM File"),
             defaultextension=".qasm",
-            filetypes=[("OpenQASM", "*.qasm"), (self.ui("All files"), "*.*")],
+            filetypes=[("OpenQASM", "*.qasm *.qasm3"), (self.ui("All files"), "*.*")],
         )
         if p:
             Path(p).write_text(self.text.get("1.0", "end"), encoding="utf-8")
@@ -1627,8 +1635,8 @@ class SMQLLMGuiApp(_StudioJobs):
                 or sum(1 for i in qc.instructions if is_gate_instruction(i))
             )
             defs = getattr(qc, "gate_definitions", {})
-            msg = Message("Valid OpenQASM 2.0: {} qubit(s), {} custom macro(s), {:,} primitive gate(s).",
-                          n, len(defs), n_gates)
+            msg = Message("Valid OpenQASM {}: {} qubit(s), {} custom macro(s), {:,} primitive gate(s).",
+                          qc.qasm_version, n, len(defs), n_gates)
             self.ui.bind(self.var_status.set, msg)
         except Exception as e:
             messagebox.showerror(self.ui("QASM Validation Error"), str(e))
@@ -2381,10 +2389,10 @@ def launch_gui(checkpoint: str | None = None, qasm: str | None = None) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="SMQLLM Quantum Studio for OpenQASM 2.0 and amplitude analysis"
+        description="SMQLLM Quantum Studio for OpenQASM 2 and 3 and amplitude analysis"
     )
     ap.add_argument("--checkpoint", default=None, help="optional path to .pt checkpoint")
-    ap.add_argument("--qasm", default=None, help="optional path to .qasm file")
+    ap.add_argument("--qasm", default=None, help="optional path to .qasm or .qasm3 file")
     args = ap.parse_args()
     launch_gui(checkpoint=args.checkpoint, qasm=args.qasm)
 

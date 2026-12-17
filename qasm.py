@@ -1,4 +1,4 @@
-"""OpenQASM 2.0 parser, custom gate macro registry, and lazy instruction expansion."""
+"""OpenQASM 2.x and static 3.0 imports with shared lazy instruction expansion."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class BodyStmt:
 
 @dataclass(slots=True)
 class GateDef:
-    """A reusable OpenQASM 2.0 ``gate`` definition."""
+    """A reusable OpenQASM ``gate`` definition."""
 
     name: str
     params: tuple[str, ...]
@@ -1106,8 +1106,16 @@ def _expand_invocation_to_arrays(
     return _instructions_to_arrays(_expand_invocation(inv, registry), token_to_id)
 
 
+def _is_qasm3(text: str) -> bool:
+    """Only dispatch on the version directive, ignoring leading comments."""
+    text = text.removeprefix("\ufeff").lstrip()
+    if text.startswith("/"):
+        text = _strip_qasm_comments(text).lstrip()
+    return bool(re.match(r"OPENQASM\s+3\b", text))
+
+
 def circuit_from_qasm(text: str):
-    """Parse OpenQASM 2.0 into a smq_transformer QuantumCircuit.
+    """Parse OpenQASM 2.x or static OpenQASM 3.0 into a QuantumCircuit.
 
     Custom ``gate`` definitions of arbitrary arity are stored once in a
     registry and expanded recursively/lazily into the existing primitive
@@ -1115,6 +1123,10 @@ def circuit_from_qasm(text: str):
     """
     if not _CALL_STYLE:
         probe_gates(verbose=False)
+    text = text.removeprefix("\ufeff")
+    if _is_qasm3(text):
+        from .qasm3 import parse_static
+        return parse_static(text)
     registry, top = _scan_qasm_structure(text)
     macro_costs = _validate_gate_registry(registry)
 
@@ -1208,8 +1220,15 @@ def circuit_from_qasm(text: str):
     if total_qubits < 1:
         raise ValueError("no qreg found in QASM input")
 
+    return _assemble(invocations, registry, total_primitives, qregs, cregs, mid_measurement, "2.0")
+
+
+def _assemble(invocations, registry, total_primitives, qregs, cregs, mid_measurement, version):
+    total_qubits = sum(size for _, size in qregs.values())
+    total_cbits = sum(size for _, size in cregs.values())
     qc = QuantumCircuit(total_qubits, total_qubits)
     qc.name = "qasm_import"
+    qc.qasm_version = version
     qc.gate_definitions = registry
     qc.custom_gate_registry = registry
     qc.instructions = _LazyInstructions(invocations, registry, total_primitives)
