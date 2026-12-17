@@ -1,6 +1,6 @@
 """Exact Wid oracle for clean, repeated Boolean phase and reflection circuits."""
 
-from math import sqrt
+from math import comb, prod, sqrt
 
 import numpy as np
 
@@ -66,10 +66,10 @@ class _BooleanFunctions:
         return sign if bits == initial else None
 
 
-class _PhaseReadout:
-    """Keep the full Born distribution using counts on decision branches."""
+class _DecisionCounts:
+    """Count both truth values under each prefix, including skipped variables."""
 
-    def __init__(self, nodes, root, wires, phase, n, rounds, limit):
+    def __init__(self, nodes, root, wires, phase, n):
         self.root, self.wires, self.phase, self.n = root, wires, phase, n
         width = len(wires)
         self.nodes = {0: (width, 0, 0, 0), 1: (width, 1, 1, 1)}
@@ -82,7 +82,34 @@ class _PhaseReadout:
             pos, _, _, count = self.nodes[key]
             return count << (pos - depth)
 
-        marked = visit(root, 0)
+        self.marked = visit(root, 0)
+
+    def _locate(self, rank, weights):
+        """Read a lexicographic interval without listing its basis words."""
+        key, word = self.root, 0
+        for pos in range(len(self.wires)):
+            q, low, high, _ = self.nodes[key]
+            if q > pos:
+                low = high = key
+            j, _, _, count = self.nodes[low]
+            remaining = len(self.wires) - pos - 1
+            marked = count << (j - pos - 1)
+            left = marked * weights[1] + ((1 << remaining) - marked) * weights[0]
+            one = rank >= left
+            if one:
+                rank -= left
+            key = high if one else low
+            word = (word << 1) | one
+        return word, key
+
+
+class _PhaseReadout(_DecisionCounts):
+    """Keep the full Born distribution using counts on decision branches."""
+
+    def __init__(self, nodes, root, wires, phase, n, rounds, limit):
+        super().__init__(nodes, root, wires, phase, n)
+        width = len(wires)
+        marked = self.marked
         size = 1 << width
         # The two amplitudes are signed integers with a common scale. The
         # actual H-X-MCX-X-H gates implement I - 2|s><s|, including its sign.
@@ -109,21 +136,7 @@ class _PhaseReadout:
         self.words, self.amplitudes = self._arrays(rows)
 
     def _select(self, rank, weights):
-        """Read a lexicographic interval without listing its basis words."""
-        key, word = self.root, 0
-        for pos in range(len(self.wires)):
-            q, low, high, _ = self.nodes[key]
-            if q > pos:
-                low = high = key
-            j, _, _, count = self.nodes[low]
-            remaining = len(self.wires) - pos - 1
-            marked = count << (j - pos - 1)
-            left = marked * weights[1] + ((1 << remaining) - marked) * weights[0]
-            one = rank >= left
-            if one:
-                rank -= left
-            key = high if one else low
-            word = (word << 1) | one
+        word, key = self._locate(rank, weights)
         return word, self.values[key]
 
     def _arrays(self, rows):
@@ -148,6 +161,200 @@ class _PhaseReadout:
                 rank >>= -extra
             rows.append(self._select(rank, self.weights))
         return self._arrays(rows)
+
+
+def _wire_groups(layers, wires, phase):
+    """Group wires only when their complete RZ and phase-target CZ histories agree."""
+    history = {q: [] for q in wires}
+    for layer in layers:
+        angles = {q: [] for q in wires}
+        swaps = set()
+        for name, qs, params in layer:
+            if name == "RZ":
+                if qs[0] not in history:
+                    return None
+                angles[qs[0]].append(params[0])
+            elif name == "CZ":
+                # The Boolean proof establishes that work bits are zero here.
+                if any(q != phase and q not in history for q in qs):
+                    continue
+                if phase not in qs:
+                    return None
+                other = qs[0] if qs[1] == phase else qs[1]
+                swaps.symmetric_difference_update((other,))
+            else:
+                return None
+        for q in wires:
+            history[q].append((tuple(angles[q]), q in swaps))
+    groups = {}
+    for bit, q in enumerate(reversed(wires)):
+        groups.setdefault(tuple(history[q]), []).append(bit)
+    return groups
+
+
+class _LayeredPhaseReadout(_DecisionCounts):
+    """Propagate both X eigenstates of the phase qubit through every round.
+
+    A word's oracle bit and Hamming weight in each group determine its whole
+    evolution. Store the smaller truth set as ranks within weight classes.
+    Every other word is represented by the complement of those ranks.
+    """
+
+    def __init__(self, nodes, root, wires, phase, n, groups, limit, budget, progress):
+        super().__init__(nodes, root, wires, phase, n)
+        self.groups = tuple(groups.values())
+        width = len(wires)
+        size = 1 << width
+        bins = prod(len(g)+1 for g in self.groups)
+        self.minority = int(self.marked <= size // 2)
+        small = min(self.marked, size-self.marked)
+        # Include both sectors, class indices, scratch, and the sparse ranks.
+        need = bins*(384 + 16*len(groups)) + small*(256 + width//8)
+        if need + 256*len(self.nodes) > budget:
+            raise _TooLarge
+        self.exceptions = {}
+        weights = (1-self.minority, self.minority)
+        for i in range(small):
+            if progress and i % 4096 == 0:
+                progress("frontier", 0, 1, i, small)
+            word, _ = self._locate(i, weights)
+            code, rank = self._index(word)
+            self.exceptions.setdefault(code, []).append(rank)
+
+        # Count every input once without building a 2**width state vector.
+        dtype = object if width >= 63 else np.int64
+        counts = np.ones(1, dtype=dtype)
+        for g in self.groups:
+            multiplicity = [comb(len(g), k) for k in range(len(g)+1)]
+            counts = np.multiply.outer(counts, np.asarray(multiplicity, dtype=dtype)).ravel()
+        rare = np.zeros_like(counts)
+        for code, ranks in self.exceptions.items():
+            ranks.sort()
+            rare[code] = len(ranks)
+        populations = np.stack((counts-rare, rare))
+        if not self.minority:
+            populations = populations[::-1]
+        marked, self.codes = np.nonzero(populations)
+        self.marked_classes = marked.astype(bool)
+        self.sizes = populations[marked, self.codes]
+        fractions = np.asarray(self.sizes / size, dtype=float)
+        self.values = self._evolve(tuple(groups), fractions, progress)
+        mass = np.abs(self.values)**2 * fractions
+        if not np.isclose(mass.sum(), 1., rtol=1e-10, atol=0.):
+            raise FloatingPointError("Invalid Wid phase-class probability")
+        self.cdf = mass.ravel().cumsum()
+        self.values *= sqrt(2.**-(width % 2)) / (1 << (width//2))
+        self.nbytes = (sum(a.nbytes for a in (self.values, self.cdf, self.sizes,
+                       self.codes, self.marked_classes)) + small*(256 + width//8))
+
+        # Rank by the individual Born amplitudes, never the class masses.
+        leaders = []
+        for key in np.argsort(-np.abs(self.values.ravel()), kind="stable")[:limit]:
+            if self.values.flat[key] == 0:
+                break
+            count = int(self.sizes[key % len(self.codes)])
+            k = min(limit-len(leaders), count)
+            leaders.extend((key, j*count//k) for j in range(k))
+            if len(leaders) == limit:
+                break
+        self.words, self.amplitudes = self._rows(leaders)
+
+    def _evolve(self, histories, fractions, progress):
+        # Coefficients are relative to the uniform amplitude. Oracle X gates
+        # change only |-> signs. The diffuser reflects that sector about zero
+        # after subtracting twice its mean and acts as identity on |+>.
+        values = np.zeros((2, len(self.codes)), complex)
+        values[1] = 1.
+        digits = []
+        left = self.codes
+        for group in reversed(self.groups):
+            left, k = np.divmod(left, len(group)+1)
+            digits.append(k)
+        digits.reverse()
+        rounds = len(histories[0])
+        for i in range(rounds):
+            if progress:
+                progress("frontier", 0, 1, i, rounds)
+            values[1, self.marked_classes] *= -1
+            values[1] -= 2 * np.sum(fractions * values[1])
+            angle = np.zeros(len(self.codes))
+            swap = np.zeros(len(self.codes), bool)
+            for history, group, k in zip(histories, self.groups, digits):
+                rotations, toggle = history[i]
+                for theta in rotations:
+                    angle += (k - len(group)/2) * theta
+                if toggle:
+                    swap ^= (k & 1).astype(bool)
+            # Z maps |+> to |-> and vice versa. The terminal H maps these
+            # sectors to computational bits 0 and 1 before Wid's suffix.
+            values[:, swap] = values[::-1, swap]
+            values *= np.exp(1j * angle)
+        return values
+
+    def _index(self, word):
+        """Mixed-radix weights and combinatorial rank within those weights."""
+        code = rank = 0
+        for group in self.groups:
+            weight = local = 0
+            for i, bit in enumerate(group):
+                if word >> bit & 1:
+                    weight += 1
+                    local += comb(i, weight)
+            code = code * (len(group)+1) + weight
+            rank = rank * comb(len(group), weight) + local
+        return code, rank
+
+    def _word(self, index, rank):
+        code = int(self.codes[index])
+        skipped = self.exceptions.get(code, ())
+        if self.marked_classes[index] == self.minority:
+            rank = skipped[rank]
+        else:
+            # Locate the requested rank in the complement of the sparse set.
+            lo, hi = 0, len(skipped)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if skipped[mid] - mid <= rank:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            rank += lo
+        word = 0
+        for group in reversed(self.groups):
+            code, k = divmod(code, len(group)+1)
+            rank, local = divmod(rank, comb(len(group), k))
+            for i in reversed(range(len(group))):
+                if k and local >= comb(i, k):
+                    word |= 1 << group[i]
+                    local -= comb(i, k)
+                    k -= 1
+        return word
+
+    def _rows(self, selections):
+        from .wid_jump import _bits_for_words
+        keys, ranks = zip(*selections)
+        sectors, indices = np.divmod(keys, len(self.codes))
+        words = [self._word(i, rank) for i, rank in zip(indices, ranks)]
+        bits = np.zeros((len(words), self.n), np.uint8)
+        bits[:, self.wires] = _bits_for_words(words, len(self.wires))
+        bits[:, self.phase] = sectors
+        return bits, self.values[sectors, indices]
+
+    def draw(self, rng, first):
+        from .wid_jump import _draw_indices
+        keys = _draw_indices(self.cdf, first)
+        sizes = self.sizes[keys % len(self.codes)]
+        if sizes.dtype == object:
+            def choose(count):
+                bits = (count-1).bit_length()
+                while True:
+                    candidate = int.from_bytes(rng.bytes((bits+7)//8), "big") >> (-bits % 8)
+                    if candidate < count:
+                        return candidate
+            ranks = [choose(int(count)) for count in sizes]
+        else:
+            ranks = rng.integers(sizes).tolist()
+        return self._rows(zip(keys, ranks))
 
 
 def phase_readout(ops, n, budget, limit, progress):
@@ -176,11 +383,20 @@ def phase_readout(ops, n, budget, limit, progress):
         sections.append(ops[i:j])
         i = j + width
     period = i - start
-    rounds, remainder = divmod(len(ops)-1-start, period)
-    if remainder or not rounds:
-        return None
     block = ops[start:i]
-    if any(ops[k:k+period] != block for k in range(i, len(ops)-1, period)):
+    layers = []
+    while True:
+        j = i
+        while i < len(ops)-1 and ops[i][0] in ("CZ", "RZ"):
+            i += 1
+        layers.append(ops[j:i])
+        if i == len(ops)-1:
+            break
+        if i+period > len(ops)-1 or ops[i:i+period] != block:
+            return None
+        i += period
+    groups = _wire_groups(layers, wires, phase) if any(layers) else None
+    if any(layers) and groups is None:
         return None
     if progress:
         progress("gates", 0, len(ops), 0, 0)
@@ -196,7 +412,12 @@ def phase_readout(ops, n, budget, limit, progress):
         root = functions.phase(sections[0], initial, phase)
         if root is None:
             return None
-        return _PhaseReadout(functions.nodes, root, wires, phase, n, rounds, limit)
+        nodes = functions.nodes
+        del functions
+        if groups is not None:
+            return _LayeredPhaseReadout(nodes, root, wires, phase, n, groups, limit,
+                                        budget, progress)
+        return _PhaseReadout(nodes, root, wires, phase, n, len(layers), limit)
     except (_TooLarge, RecursionError):
         # Never approximate a Boolean function by dropping a branch.
         return None

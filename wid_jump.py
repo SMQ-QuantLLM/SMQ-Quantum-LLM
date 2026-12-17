@@ -1877,6 +1877,7 @@ def leader_factors(circuit, *, budget=None, seed=0, allow_estimates=False, progr
                 row_bytes -= group.basis.rows.nbytes
             elif group.phase_readout is not None:
                 row_bytes = max(0, row_bytes - 256 * len(group.phase_readout.nodes)
+                                - getattr(group.phase_readout, "nbytes", 0)
                                 - group.words.nbytes - group.amplitudes.nbytes)
             elif group.basis is None:
                 row_bytes = max(0, row_bytes - group.words.nbytes - group.amplitudes.nbytes
