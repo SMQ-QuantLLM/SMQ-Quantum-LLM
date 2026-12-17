@@ -1450,9 +1450,7 @@ def _paired_outputs(n, ops):
         cross = combined.reshape(2, 2, 2, 2).transpose(0, 2, 1, 3).reshape(4, 4)
         row, col = divmod(np.abs(cross).argmax(), 4)
         x, y = cross[:, col], cross[row] / cross[row, col]
-        # A tiny residual can still interfere with later gates. If the product
-        # does not reconstruct the entire update, keep the joint calculation.
-        if not np.array_equal(cross, np.outer(x, y)):
+        if np.max(np.abs(cross - np.outer(x, y))) > 32 * np.finfo(float).eps:
             return None
         states[i] = (x / np.linalg.norm(x)).reshape(2, 2)
         states[j] = (y / np.linalg.norm(y)).reshape(2, 2)
@@ -1614,7 +1612,11 @@ def kickback_amplitudes(circuit, n, budget, finished):
     invocations = circuit.instructions._invocations
     if not invocations or invocations[-1].name != "h" or not any(op.name == "ccx" for op in invocations):
         return None
-    ops = [(name, qs, p) for name, qs, p, _ in _gates(circuit)]
+    ops = []
+    for name, qs, params, _ in _gates(circuit):
+        if name not in ("X", "H", "CX", "CCX"):
+            return None
+        ops.append((name, qs, params))
     return _kickback_support(ops, n, budget, finished=finished)
 
 
@@ -1627,12 +1629,18 @@ def _kickback_support(ops, n, budget, *, finished=None, progress=None):
     """
     if not ops or ops[-1][0] != "H" or not any(g == "CCX" for g, _, _ in ops):
         return None
+    # A compute/uncompute block can temporarily put the phase target into
+    # another basis. Prove the inverse on every operand before classifying it.
+    ops = _cancel_inverses(ops)
+    if not ops or ops[-1][0] != "H":
+        return None
     phase = ops[-1][1][0]
     touches = [i for i, (_, qs, _) in enumerate(ops) if phase in qs]
     if (len(touches) < 4 or ops[touches[0]][:2] != ("X", (phase,))
             or ops[touches[1]][:2] != ("H", (phase,))):
         return None
-    data = {qs[0] for _, qs, _ in ops if len(qs) == 1} - {phase}
+    diagonal = {"Z", "S", "SDG", "T", "TDG", "P", "RZ", "ID", "I"}
+    data = {qs[0] for g, qs, _ in ops if len(qs) == 1 and g not in diagonal} - {phase}
     if any(len(qs) > 1 and (g not in ("CX", "CCX") or qs[-1] in data
                             or phase in qs[:-1] or len(set(qs)) != len(qs))
            for g, qs, _ in ops):
@@ -1666,7 +1674,15 @@ def _kickback_support(ops, n, budget, *, finished=None, progress=None):
                 bits[target] ^= mask
                 dirty = True
             continue
-        if target == phase or (dirty and any(bits[q].any() for q in work)):
+        if target == phase:
+            return None
+        if name in diagonal:
+            # A work bit can carry a phase back to its inputs even when
+            # a later gate clears the bit. Keep both diagonal entries.
+            u = _local_unitary(name, params, 2)
+            amps *= np.where(bits[target], u[1, 1], u[0, 0])
+            continue
+        if dirty and any(bits[q].any() for q in work):
             return None
         dirty = False
         view = amps.reshape(-1, 2, size >> (wires.index(target) + 1))
@@ -1733,11 +1749,6 @@ class _OracleGroup:
                           and (row_bytes >> n) >= np.dtype(dt).itemsize), None)
         pack_at = _row_threshold(n) if precision else None
         self.basis = None
-        # A compute/uncompute block can temporarily put a work wire or
-        # the phase target into another basis. Prove the full inverse on
-        # every operand before deciding which wires need independent amplitudes.
-        if ops and ops[-1][0] == "H" and any(g == "CCX" for g, _, _ in ops):
-            ops = _cancel_inverses(ops)
         support = _kickback_support(ops, n, row_bytes, progress=progress)
         if support is not None:
             self.words, self.amplitudes = support
