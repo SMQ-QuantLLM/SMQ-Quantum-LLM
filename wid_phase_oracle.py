@@ -4,6 +4,8 @@ from math import comb, prod, sqrt
 
 import numpy as np
 
+from .wid_precision import SCALE_BITS, amplitudes, uniform_scale
+
 
 class _TooLarge(Exception):
     pass
@@ -119,9 +121,13 @@ class _PhaseReadout(_DecisionCounts):
             a, b = -(a << (width-1)) - total, (b << (width-1)) - total
         self.shift = width + 2*rounds*(width-1)
         self.weights = b*b, a*a
-        scale = 1 << (self.shift // 2)
-        factor = sqrt(.5) if self.shift % 2 else 1.
-        self.values = (b/scale * factor, a/scale * factor)
+        if width >= 2 * SCALE_BITS:
+            scale = uniform_scale(self.shift)
+            self.values = (b * scale, a * scale)
+        else:
+            scale = 1 << (self.shift // 2)
+            factor = sqrt(.5) if self.shift % 2 else 1.
+            self.values = (b/scale * factor, a/scale * factor)
 
         # Equal-amplitude classes need only representatives for top-k.
         # Shots below use every member, independently of this display list.
@@ -145,7 +151,7 @@ class _PhaseReadout(_DecisionCounts):
         bits = np.zeros((len(rows), self.n), np.uint8)
         bits[:, self.wires] = _bits_for_words(words, len(self.wires))
         bits[:, self.phase] = 1  # H|-> before the reversible suffix
-        return bits, np.array(values, complex)
+        return bits, amplitudes(values)
 
     def draw(self, rng, first):
         rows = []
@@ -243,7 +249,8 @@ class _LayeredPhaseReadout(_DecisionCounts):
         if not np.isclose(mass.sum(), 1., rtol=1e-10, atol=0.):
             raise FloatingPointError("Invalid Wid phase-class probability")
         self.cdf = mass.ravel().cumsum()
-        self.values *= 2.**(-width/2)
+        # Every class shares this factor. Apply it only to the selected rows.
+        self.scale = uniform_scale(width) if width >= 2 * SCALE_BITS else 2.**(-width/2)
         self.nbytes = (sum(a.nbytes for a in (self.values, self.cdf, self.sizes,
                        self.codes, self.marked_classes)) + small*(256 + width//8))
 
@@ -338,7 +345,7 @@ class _LayeredPhaseReadout(_DecisionCounts):
         bits = np.zeros((len(words), self.n), np.uint8)
         bits[:, self.wires] = _bits_for_words(words, len(self.wires))
         bits[:, self.phase] = sectors
-        return bits, self.values[sectors, indices]
+        return bits, self.values[sectors, indices] * self.scale
 
     def draw(self, rng, first):
         from .wid_jump import _draw_indices

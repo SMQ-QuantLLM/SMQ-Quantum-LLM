@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 
 from PyQt5 import QtWidgets as W
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
@@ -25,7 +26,7 @@ from PyQt5.QtGui import (
 )
 
 from .gates import GATE_SPECS
-from .gui import format_flex, format_phase_pi, phase_to_hex
+from .gui import _bar_fraction, format_flex, format_phase_pi, phase_to_hex
 from .ui_text import Message, UiLanguage
 from .utils import format_gate_step
 
@@ -540,9 +541,10 @@ class ReadoutChart(W.QAbstractScrollArea):
             peak = max((r[k] or 0 for r in self.items for k in keys), default=0.0)
             if peak <= 0:
                 peak = 1.0
-            scale = 10 ** max(-323, math.floor(math.log10(peak)))
+            scale = (Decimal(1).scaleb(peak.adjusted()) if isinstance(peak, Decimal)
+                     else 10 ** max(-323, math.floor(math.log10(peak))))
             self.limit = next(
-                x * scale for x in (1, 2, 3, 4, 5, 6, 8, 10, 12) if x * scale >= peak * (1 - 1e-10)
+                x * scale for x in (1, 2, 3, 4, 5, 6, 8, 10, 12) if x * scale >= peak - peak / 10**10
             )
         self.horizontalScrollBar().setValue(0)
         self._layout()
@@ -762,7 +764,7 @@ class ReadoutChart(W.QAbstractScrollArea):
             if mode == 2:
                 txt = f"{1 - 2 * j / ticks:g}"
             else:
-                v = self.limit * (1 - j / ticks)
+                v = self.limit * (ticks - j) / ticks
                 txt = (
                     (f"{v:.4g}" if mode == 0 else f"{v:.1%}")
                     if v >= 0.001
@@ -812,7 +814,7 @@ class ReadoutChart(W.QAbstractScrollArea):
             bw = max(3, step * 0.82)
             for j, v in enumerate(values):
                 x = cx + (j - (count - 1) / 2) * step
-                bar_height = v * height / 2 if mode == 2 else float(v) / self.limit * height
+                bar_height = v * height / 2 if mode == 2 else _bar_fraction(v, self.limit) * height
                 y = origin - bar_height
                 color = legend[j][1]
                 if mode == 0 and (exact_only or row["llm_phase"] is not None):

@@ -5,6 +5,7 @@ from itertools import groupby
 import numpy as np
 
 from .wid_jump import _bits_for_words, _draw_indices, _matrix, _mix_rows, _positions
+from .wid_precision import Product
 
 
 def _parallel_cz(ops):
@@ -96,7 +97,7 @@ class _ActiveRows:
             size = end - start
             state = np.ones((1, 1), complex)
             rows = np.zeros(size, np.intp)
-            scale = np.ones(size)
+            scale = Product(size)
             for j, (new, gates, ready, axes) in enumerate(self.stages):
                 if self.progress:
                     self.progress("frontier", start, len(first), j, len(self.stages))
@@ -127,12 +128,15 @@ class _ActiveRows:
                 norm = np.sqrt(m[rows, chosen])
                 if not np.all(np.isfinite(norm) & (norm > 0)):
                     raise FloatingPointError("Invalid Wid conditional probability")
-                scale *= norm
+                scale.multiply(norm)
                 indices, rows = np.unique(rows * m.shape[1] + chosen, return_inverse=True)
                 state = out[indices // m.shape[1], indices % m.shape[1]]
                 state /= np.sqrt(m.ravel()[indices, None])
                 del table, out, cdf, m
-            values[start:end] = state[rows, 0] * scale
+            factor = scale.result()
+            if factor.dtype == object and values.dtype != object:
+                values = values.astype(object)
+            values[start:end] = state[rows, 0] * factor
         return bits, values
 
 

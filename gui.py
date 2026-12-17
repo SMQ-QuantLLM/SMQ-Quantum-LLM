@@ -53,6 +53,7 @@ from .tokenizer import CircuitTokenizer
 from .triple_amplitudes import AmplitudesUnavailable
 from .ui_text import LANGUAGES, SAMPLING_TIP, ZH_CN, Message, UiLanguage, joined
 from .utils import default_device, format_gate_step, torch
+from .wid_precision import wide
 
 
 # ---------------------------------------------------------------------------
@@ -188,9 +189,22 @@ def format_flex(v: float) -> str:
     return f"{v:.4f}"
 
 
+def _phase(z):
+    return float(wide.arg(z)) if isinstance(z, wide.mpc) else math.atan2(z.imag, z.real)
+
+
+def _bar_fraction(value, limit):
+    # Only convert the dimensionless pixel ratio to a machine float.
+    if isinstance(limit, Decimal):
+        return float(Decimal(value) / limit)
+    return float(value) / limit
+
+
 def format_complex(z: complex) -> str:
-    re_v = float(z.real)
-    im_v = float(z.imag)
+    if isinstance(z, wide.mpc):
+        re_v, im_v = Decimal(str(z.real)), Decimal(str(z.imag))
+    else:
+        re_v, im_v = float(z.real), float(z.imag)
     sign = "+" if im_v >= 0 else "-"
     if max(abs(re_v), abs(im_v)) < 5e-5 and (re_v != 0.0 or im_v != 0.0):
         return f"{re_v:+.2e} {sign} {abs(im_v):.2e}i"
@@ -200,7 +214,7 @@ def format_complex(z: complex) -> str:
 def format_phase_pi(z: complex, mag_tol: float = 0.0) -> str:
     if abs(z) < mag_tol:
         return "0.00π (0°)"
-    ang = math.atan2(z.imag, z.real)
+    ang = _phase(z)
     return f"{ang / math.pi:+.2f}π ({math.degrees(ang):+.0f}°)"
 
 
@@ -989,9 +1003,12 @@ class _StudioJobs:
             eamp = (complex(exact_amps[idx]) if exact_amps is not None and idx >= 0
                     else res.get("exact_amp_map", {}).get(bstr))
             emag = abs(eamp) if eamp is not None else None
-            ephase = (math.atan2(eamp.imag, eamp.real) if (eamp is not None and emag > 0) else 0.0) if eamp is not None else None
+            ephase = (_phase(eamp) if emag else 0.0) if eamp is not None else None
             eprob = float(exact_probs[idx]) if (exact_probs is not None and idx >= 0) else None
-            if eamp is not None and eprob is None:
+            if isinstance(eamp, wide.mpc):
+                emag = Decimal(str(emag))
+                eprob = Decimal(str(eamp.real**2 + eamp.imag**2))
+            elif eamp is not None and eprob is None:
                 # On wide circuits a nonzero amplitude can have a square
                 # below the float64 range. Preserve it in the table and CSV.
                 eprob = Decimal(emag) ** 2 if 0 < emag < 1e-154 else emag * emag
@@ -2070,7 +2087,8 @@ class SMQLLMGuiApp(_StudioJobs):
         has_exact = not exact_only and any(r["exact_mag"] is not None for r in rows)
         ymax = max(
             max(r["llm_mag"] or 0.0, r["exact_mag"] or 0.0) for r in rows
-        ) * 1.18 or 1.0
+        ) or 1.0
+        ymax = ymax * 118 / 100
         absolute = res.get("triple_moments") is not None
         ymax = min(ymax if absolute else max(ymax, 0.2), 1.15)
 
@@ -2084,7 +2102,7 @@ class SMQLLMGuiApp(_StudioJobs):
             c.create_text(
                 left - 8,
                 y,
-                text=format(ymax * k / 4.0, ".2g" if absolute else ".2f"),
+                text=format(ymax * k / 4, ".2g" if absolute else ".2f"),
                 anchor="e",
                 fill=THEME["text_muted"],
                 font=("Courier", 8),
@@ -2110,7 +2128,7 @@ class SMQLLMGuiApp(_StudioJobs):
             lmag = r["exact_mag" if exact_only else "llm_mag"]
             lph = r["exact_phase" if exact_only else "llm_phase"]
             lcol = THEME["accent"] if lph is None else phase_to_hex(lph, s_pct=85.0, l_pct=48.0)
-            y_llm = top + ph - (ph * lmag / ymax)
+            y_llm = top + ph - ph * _bar_fraction(lmag, ymax)
             c.create_rectangle(
                 x0, y_llm, x0 + bw, top + ph, fill=lcol, outline=THEME["accent_hi"], width=1
             )
@@ -2137,7 +2155,7 @@ class SMQLLMGuiApp(_StudioJobs):
                 eph = r["exact_phase"] or 0.0
                 ecol = phase_to_hex(eph, s_pct=55.0, l_pct=34.0)
                 x1 = x0 + bw + 3
-                y_ex = top + ph - (ph * emag / ymax)
+                y_ex = top + ph - ph * _bar_fraction(emag, ymax)
                 c.create_rectangle(
                     x1, y_ex, x1 + bw, top + ph, fill=ecol, outline=THEME["exact_bar"], width=1
                 )
@@ -2205,7 +2223,7 @@ class SMQLLMGuiApp(_StudioJobs):
         if res["exact_probs"] is not None or res.get("exact_amp_map") is not None:
             series.append(("Est. P" if res.get("wid_projected") else "Exact |ψ|²",
                            "exact_prob", THEME["exact_bar"]))
-        ymax = float(max(r[key] or 0.0 for r in rows for _, key, _ in series)) * 1.15 or 1.0
+        ymax = max(r[key] or 0.0 for r in rows for _, key, _ in series) * 115 / 100 or 1.0
 
         left, right_pad, top, bottom = 54, 24, 36, (68 if res["n"] > 4 else 46)
         pw, ph = max(40, w - left - right_pad), max(40, h - top - bottom)
@@ -2216,7 +2234,7 @@ class SMQLLMGuiApp(_StudioJobs):
             c.create_text(
                 left - 8,
                 y,
-                text=f"{ymax * k / 4.0:.2g}" if shots_only else f"{ymax * k / 4.0:.2f}",
+                text=format(ymax * k / 4, ".2g" if shots_only or ymax < .01 else ".2f"),
                 anchor="e",
                 fill=THEME["text_muted"],
                 font=("Courier", 8),
@@ -2243,7 +2261,7 @@ class SMQLLMGuiApp(_StudioJobs):
             for j, (_, key, color) in enumerate(series):
                 if r[key] is not None:
                     x = x0 + j * (bw + 1)
-                    y = top + ph - ph * float(r[key]) / ymax
+                    y = top + ph - ph * _bar_fraction(r[key], ymax)
                     c.create_rectangle(x, y, x + bw, top + ph, fill=color, outline="")
             cx_label = x0 + (n_bars * bw) * 0.5
             lbl = f"|{r['bits']}⟩"

@@ -20,6 +20,7 @@ import numpy as np
 
 from .gates import gate_1q, gate_2q
 from .qasm import _expand_invocation, _primitive_leaf_cost, _qasm_gate
+from .wid_precision import SCALE_BITS, Product, ratio, uniform_scale, wide
 
 try:
     from gmpy2 import invert, mpz
@@ -335,6 +336,12 @@ class _Layout:
     outputs: tuple
     fixed: int
     bound: int
+    uniform_h: bool = False
+
+
+def _uniform_h(ops):
+    # An independent H|0> contributes the same 1/sqrt(2) to either digit.
+    return len(ops) == 1 and ops[0][0] == "H"
 
 
 def _layout(ops, n, budget):
@@ -343,7 +350,8 @@ def _layout(ops, n, budget):
     low = m + sum(len(s.boundary) for s in sections)
     unit = 1 << (low + len(outputs))
     return _Layout(sections, num, den * factorial(m), low, unit,
-                   m + 1 if imaginary else 1, outputs, fixed, sum(s.bound for s in sections))
+                   m + 1 if imaginary else 1, outputs, fixed, sum(s.bound for s in sections),
+                   _uniform_h(ops))
 
 
 def _terms(layout):
@@ -415,6 +423,10 @@ def _coupled_inverse(denominator, width, source, clock_bits):
 class _Readout:
     """A view of terminal digits in the shared integer, with no amplitude cache."""
 
+    @property
+    def uniform_h(self):
+        return self.layout.uniform_h
+
     def __init__(self, register, layout, offset, bits, stride):
         self.register = register
         self.layout = layout
@@ -447,8 +459,7 @@ class _Readout:
 
     def _amplitude(self, code):
         real, imag = self._parts(code)
-        return complex(real * self.layout.num / self.layout.den,
-                       imag * self.layout.num / self.layout.den)
+        return ratio(real * self.layout.num, imag * self.layout.num, self.layout.den)
 
     def strongest(self, limit):
         """Keep only the strongest local coefficients, ordered before float conversion."""
@@ -494,7 +505,7 @@ class _DigitReadout(_Readout):
 
     def __init__(self, ops, n, budget, progress):
         sections, num, den, fixed, outputs, _ = _sections(ops, n, None)
-        self.layout = _Layout([], num, den, 0, 0, 0, outputs, fixed, 0)
+        self.layout = _Layout([], num, den, 0, 0, 0, outputs, fixed, 0, _uniform_h(ops))
         self.steps = [gate for section in sections for gate in section.gates]
         # With no collision each output has at most one contributing path.
         # Once K outputs attain the product bound no unseen word can beat them.
@@ -617,7 +628,7 @@ def _select_leaders(candidates, limit):
 def strongest_products(factors, n, limit):
     """Merge sorted probability products. Every discarded prefix already
     has at least limit better prefixes with the same possible continuations.
-    Retain integer coefficients until final conversion to complex128.
+    Retain integer coefficients until final readout.
     """
     def products(prefix, local):
         weight, word, real, imag = prefix
@@ -626,6 +637,7 @@ def strongest_products(factors, n, limit):
 
     best = [(-1, 0, 1, 0)]
     num = den = 1
+    uniform_bits = 0
     for wires, readout in factors:
         positions = tuple(n - q - 1 for q in reversed(wires))
         local = [(mass, _scatter(word, positions), a, b)
@@ -634,9 +646,15 @@ def strongest_products(factors, n, limit):
         # original wire order gives a reproducible choice of basis words.
         streams = (products(prefix, local) for prefix in best)
         best = list(islice(merge(*streams), limit))
-        num *= readout.layout.num
-        den *= readout.layout.den
-    return [(word, complex(a * num / den, b * num / den)) for _, word, a, b in best]
+        if n >= 2 * SCALE_BITS and readout.uniform_h:
+            uniform_bits += 1
+        else:
+            num *= readout.layout.num
+            den *= readout.layout.den
+    if uniform_bits:
+        scale = uniform_scale(uniform_bits) * num / den
+        return [(word, wide.mpc(a, b) * scale) for _, word, a, b in best]
+    return [(word, ratio(a * num, b * num, den)) for _, word, a, b in best]
 
 
 def _row_threshold(n):
@@ -784,7 +802,7 @@ class _FinalBasis:
             return np.concatenate(bits), np.concatenate(amps)
         bits = np.empty((len(first), len(self.steps)), np.uint8)
         values = np.broadcast_to(self.initial, (len(first), len(self.initial)))
-        scale = np.ones(len(first))
+        scale = Product(len(first))
         for q, (iz, io, u) in enumerate(self.steps):
             source = np.empty((len(values), values.shape[1] + 1), complex)
             source[:, :-1] = values
@@ -800,8 +818,8 @@ class _FinalBasis:
             values = np.where(selected[:, None], one, zero)
             norm = np.sqrt(np.where(selected, p1, p0))
             values /= norm[:, None]
-            scale *= norm
-        return bits, values[:, 0] * scale
+            scale.multiply(norm)
+        return bits, values[:, 0] * scale.result()
 
 
 @lru_cache(maxsize=256)
@@ -1110,18 +1128,18 @@ class _PathPopulation:
                 p0[prefix, paths[chosen]]).astype(np.uint8)
         if self.marginals:
             location = {q: j for j, q in enumerate(prefix)}
-            correction = np.ones(proposals)
+            correction = Product(proposals)
             for targets, mass in self.marginals:
                 indices = _draw_indices(mass.cumsum(), rng.random(proposals))
                 bits[:, [location[q] for q in targets]] = (
                     indices[:, None] >> np.arange(len(targets) - 1, -1, -1)) & 1
-                correction *= np.sqrt(mass[indices] * len(mass))
+                correction.multiply(np.sqrt(mass[indices] * len(mass)))
         conditional, scale, ratios = _condition_paths(
             paths, coeff, transfer[prefix], bits, codes, 1 << k)
         if self.marginals:
             # Both the proposal and the target changed by p(s)/2^-|s|.
             # Their ratio is unchanged. Amplitudes get its positive square root.
-            scale *= correction
+            scale = scale * correction.result()
         cumulative = np.cumsum(ratios)
         total = cumulative[-1]
         if not np.isfinite(total) or total <= 0:
@@ -1200,7 +1218,14 @@ def _condition_paths(paths, coeff, matrices, outputs, codes, width):
     scale = np.empty(len(outputs))
     ratios = np.empty(len(outputs))
     zero = matrices == 0
-    entries = np.log(np.where(zero, 1., matrices))
+    entries = np.log(np.where(zero, 1.+0j, matrices))
+    # Extract the common 2^(-b/2) of balanced gates before summing logs.
+    # This also avoids accumulating thousands of rounded log(1/sqrt(2))s.
+    balanced = 0
+    if len(matrices) >= 2 * SCALE_BITS:
+        flat = (np.abs(np.abs(matrices) - np.sqrt(.5)) <= np.finfo(float).eps).all(axis=(1, 2))
+        balanced = int(flat.sum())
+        entries.real[flat] = 0.
 
     def terms(matrix):
         fixed = matrix[:, 0, 0]
@@ -1227,8 +1252,13 @@ def _condition_paths(paths, coeff, matrices, outputs, codes, width):
         # unmeasured words are orthogonal and contribute their squared norms.
         values = np.add.reduceat(contributions, starts, axis=1)
         amps[sl, columns] = values
-        scale[sl] = np.exp(peak)
+        scale[sl] = peak
         ratios[sl] = (np.abs(values)**2).sum(axis=1) / (np.abs(contributions)**2).sum(axis=1)
+    if np.any(scale - balanced * (.5 * np.log(2.)) < -SCALE_BITS * np.log(2.)):
+        common = uniform_scale(balanced)
+        scale = np.array([common * wide.exp(float(x)) for x in scale], dtype=object)
+    else:
+        scale = np.exp(scale) * 2.**(-balanced/2)
     return amps, scale, ratios
 
 
@@ -1391,13 +1421,13 @@ class _PairedOutputs:
 
     def draw(self, rng, first):
         bits = np.empty((len(first), 2*len(self.pairs)), np.uint8)
-        amplitudes = np.ones(len(first), complex)
+        amplitudes = Product(len(first))
         for i, (a, b) in enumerate(self.pairs):
             u = first if not i else rng.random(len(first))
             word = _draw_indices(self.cdf[i], u)
             bits[:, a], bits[:, b] = word >> 1, word & 1
-            amplitudes *= self.values[i, word]
-        return bits, amplitudes
+            amplitudes.multiply(self.values[i, word])
+        return bits, amplitudes.result()
 
 
 def _paired_outputs(n, ops):
@@ -1739,6 +1769,7 @@ class _OracleGroup:
 
     def __init__(self, ops, row_bytes, *, seed=0, budget=None, allow_estimates=False, progress=None):
         state = {0: (1, 0)}
+        self.uniform_h = _uniform_h(ops)
         self.projected = False
         num = den = 1
         n = 1 + max((q for _, qs, _ in ops for q in qs), default=-1)
@@ -1838,13 +1869,13 @@ class _OracleGroup:
             self.basis = _FinalBasis(n, tail, state, num, den)
             return
         keys = sorted(state)
-        amps = np.array([complex(state[w][0]*num/den, state[w][1]*num/den) for w in keys])
+        amps = np.array([ratio(state[w][0]*num, state[w][1]*num, den) for w in keys])
         self._distribution(keys, n, amps)
 
     def _distribution(self, keys, n, amps):
         self.words = _bits_for_words(keys, n)
         self.amplitudes = amps
-        self.cdf = np.cumsum(np.abs(amps)**2)
+        self.cdf = np.cumsum(np.abs(amps)**2, dtype=float)
 
     def draw(self, rng, first):
         if self.phase_readout is not None:

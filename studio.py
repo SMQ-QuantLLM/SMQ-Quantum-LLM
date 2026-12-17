@@ -1485,7 +1485,10 @@ class Studio(W.QMainWindow, _StudioJobs):
             row = layout()
             row.addWidget(label(name, "muted"))
             row.addStretch()
-            text = f"{v:,}" if key == "count" else f"{v:.10g}"
+            if key.endswith("_amp") and not isinstance(v, complex):
+                text = format_complex(v)
+            else:
+                text = f"{v:,}" if key == "count" else f"{v:.10g}"
             if key.endswith("_phase"):
                 text += f" rad   ({math.degrees(v):+.3f}°)"
             item = label(text)

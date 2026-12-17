@@ -20,6 +20,9 @@ import numpy as np
 from .evaluation import _counts_from_bits
 from .qasm import _LazyInstructions, _primitive_leaf_cost, _strip_qasm_comments, circuit_from_qasm
 from .wid_field import advance
+from .wid_precision import (PROMOTE, SCALE_BITS, WIDE_BYTES, Product, amplitudes,
+                            coefficient_layout, decode_coefficients, encode_coefficients,
+                            uniform_scale, wide)
 
 
 _START = b"WID\x01"
@@ -47,7 +50,7 @@ class WidResult:
     top: int
     shots: tuple[str, ...]
     counts: dict[str, int]
-    amplitudes: dict[str, complex]
+    amplitudes: dict[str, complex | wide.mpc]
     projected: bool = False
     probable_half: bool = False
 
@@ -196,7 +199,7 @@ class WidOracle:
         """Maximum completed record width, independent of the workspace."""
         rows = (self.shots + self.slots) * ((self.qubits + 7) // 8)
         header = _ARCHIVE_LAYOUT.size if self.shots else _LAYOUT.size
-        return (self.input_bits if self.shots else 0) + 8 * (8 + header + rows + 16 * self.slots)
+        return (self.input_bits if self.shots else 0) + 8 * (8 + header + rows + WIDE_BYTES * self.slots)
 
     def evolve(self) -> int:
         """Forward reference, invoked only when explicitly requested."""
@@ -369,7 +372,8 @@ class WidOracle:
         rows, amplitudes = self.raw_fields(position)
         stride = (self.qubits + 7) // 8
         word = int.from_bytes(rows[:stride], "big") >> (stride * 8 - self.qubits)
-        return format(word, f"0{self.qubits}b"), bytes(amplitudes[:16])
+        slot = len(amplitudes) // (len(rows) // stride) if _tag(position) in _RANKINGS + _ARCHIVES else 16
+        return format(word, f"0{self.qubits}b"), bytes(amplitudes[:slot])
 
     def raw_fields(self, position: int, *, slots=None):
         """Inspect actual stored fields, without padding absent slots with zeros."""
@@ -489,7 +493,7 @@ def _take_suffix(circuit):
     return tuple(op for op in ops[cut:] if not _is_identity(op))
 
 
-def _apply_suffix(bits, gates, *, backward=False, with_phase=False):
+def _apply_suffix(bits, gates, *, backward=False, with_phase=False, extended=False):
     """Update the current batch of output bits in place.
 
     Reverse mode recovers predecessors and the *forward* phase for the
@@ -532,6 +536,14 @@ def _apply_suffix(bits, gates, *, backward=False, with_phase=False):
         else:
             wires[qs[0]] ^= 1
     if phase is not None:
+        if extended:
+            h = uniform_scale(1)
+            roots = np.array([wide.mpc(1), wide.mpc(h, h), wide.mpc(0, 1), wide.mpc(-h, h),
+                              wide.mpc(-1), wide.mpc(-h, -h), wide.mpc(0, -1), wide.mpc(h, -h)])
+            result = roots[phase % 8]
+            if angles is not None:
+                result *= np.array([wide.expj(float(angle)) for angle in angles])
+            return result
         radians = (.25 * np.pi) * (phase % 8)
         if angles is not None:
             radians += angles
@@ -627,7 +639,7 @@ def _rank_outputs(candidates, n, limit):
     best = _select_leaders(rows, min(limit, WID_LEADERS))
     stride = (n + 7) // 8
     words = b"".join(word.to_bytes(stride, "big") for _, word, _ in best)
-    return words, np.array([amp for _, _, amp in best], dtype=">c16")
+    return words, amplitudes([amp for _, _, amp in best])
 
 
 def _probable_half_cutoff(bits, magnitudes):
@@ -638,7 +650,10 @@ def _probable_half_cutoff(bits, magnitudes):
     before squaring keeps the estimate usable beyond 1024 wires.
     """
     n = bits.shape[1]
-    if not np.all(np.isfinite(magnitudes)) or not np.any(magnitudes):
+    extended = magnitudes.dtype == object
+    finite = (all(wide.isfinite(x) for x in magnitudes) if extended
+              else np.isfinite(magnitudes).all())
+    if not finite or not np.any(magnitudes):
         raise FloatingPointError("Cannot estimate the Wid probability cutoff from these amplitudes.")
     # If the pilot covers the entire basis, each distinct word has one vote.
     if n < len(magnitudes).bit_length():
@@ -647,6 +662,16 @@ def _probable_half_cutoff(bits, magnitudes):
             middle = len(first) // 2
             return np.partition(magnitudes[first], middle)[middle]
     ordered = np.sort(magnitudes)[::-1]
+    if extended:
+        total = wide.zero
+        unit = wide.ldexp(1, -n)
+        for magnitude in ordered:
+            if not magnitude:
+                break
+            total += unit / (magnitude * magnitude)
+            if total >= len(ordered) / 2:
+                return magnitude
+        return wide.zero
     with np.errstate(divide="ignore", over="ignore"):
         weights = (1. / np.ldexp(ordered, n // 2))**2
     if n % 2:
@@ -662,18 +687,24 @@ def _sparse_products(factors, n, top):
 
     limit = min(top, WID_LEADERS)
     best = [(-1., 0, 1.+0j)]
+    uniform_bits = 0
     for wires, group in factors:
         local = []
+        uniform = n >= 2 * SCALE_BITS and group.uniform_h
+        uniform_bits += uniform
         for i in np.argsort(-np.abs(group.amplitudes), kind="stable")[:limit]:
             word = sum(1 << (n - 1 - q) for q, bit in zip(wires, group.words[i]) if bit)
-            local.append((word, complex(group.amplitudes[i])))
+            local.append((word, 1. if uniform else group.amplitudes[i]))
         # A discarded prefix has at least 'limit' stronger or equally strong
         # alternatives for every continuation. The suffix only permutes and
         # phases words, so no discarded term can interfere with a winner.
-        best = _select_leaders(((-abs(a*b), x | y, a*b) for _, x, a in best
-                                for y, b in local), limit)
+        if any(0 < abs(a) < PROMOTE for _, _, a in best) or any(0 < abs(b) < PROMOTE for _, b in local):
+            local = [(y, wide.mpc(b)) for y, b in local]
+        best = _select_leaders(((-abs(z), x | y, z) for _, x, a in best
+                                for y, b in local for z in (a*b,)), limit)
     bits = _bits_for_words([word for _, word, _ in best], n)
-    return bits, np.array([amp for _, _, amp in best])
+    values = amplitudes([amp for _, _, amp in best])
+    return bits, values * uniform_scale(uniform_bits) if uniform_bits else values
 
 
 def _sparse_ranking(factors, gates, n, top):
@@ -690,15 +721,16 @@ def _sparse_ranking(factors, gates, n, top):
         # Keep all ties until the final readout when the product fits.
         index = np.arange(count)
         bits = np.zeros((count, n), np.uint8)
-        amps = np.ones(count, complex)
+        product = Product(count, n)
         for wires, group in factors:
             index, local = np.divmod(index, len(group.words))
             bits[:, wires] = group.words[local]
-            amps *= group.amplitudes[local]
+            product.multiply(group.amplitudes[local], group)
+        amps = product.result()
 
     if gates:
-        amps *= _apply_suffix(bits, gates, with_phase=True)
-    candidates = {int.from_bytes(row, "big"): complex(amp)
+        amps *= _apply_suffix(bits, gates, with_phase=True, extended=amps.dtype == object)
+    candidates = {int.from_bytes(row, "big"): amp
                   for row, amp in zip(np.packbits(bits, axis=1), amps)}
     words, values = _rank_outputs(candidates, n, top)
     return _ranked_record(n, words, values)
@@ -719,8 +751,9 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
         for wires, digits in factors:
             if wires and digits not in tables:
                 keys, values = zip(*digits.items())
-                amps = np.asarray(values, dtype=complex)
-                tables[digits] = (_bits_for_words(keys, len(wires)), amps, np.cumsum(np.abs(amps)**2))
+                amps = amplitudes(values)
+                tables[digits] = (_bits_for_words(keys, len(wires)), amps,
+                                  np.cumsum(np.abs(amps)**2, dtype=float))
 
     rng = np.random.default_rng(seed % (1 << 64))
     projected = not packed_digits and any(group.projected for _, group in factors)
@@ -737,7 +770,7 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
         rows = min(batch, max(256, remaining) if probable_half else remaining)
         uniforms = rng.random((rows, len(factors)))
         bits = np.zeros((rows, n), np.uint8)
-        amps = np.ones(rows, complex)
+        product = Product(rows, n)
         for j, (wires, group) in enumerate(factors):
             if not wires:
                 continue
@@ -745,13 +778,14 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
                 words, coefficients, cdf = tables[group]
                 chosen = _draw_indices(cdf, uniforms[:, j])
                 bits[:, wires] = words[chosen]
-                amps *= coefficients[chosen]
+                product.multiply(coefficients[chosen], group)
             else:
                 local, values = group.draw(rng, uniforms[:, j])
                 bits[:, wires] = local
-                amps *= values
+                product.multiply(values, group)
+        amps = product.result()
         if gates:
-            amps *= _apply_suffix(bits, gates, with_phase=True)
+            amps *= _apply_suffix(bits, gates, with_phase=True, extended=amps.dtype == object)
         if probable_half:
             # Condition the joint word, once, after all groups interfere. The
             # proposals already carry Born weights. Keep ties and draw fresh
@@ -772,7 +806,7 @@ def _seeded_record(factors, gates, n, shots, seed, top, draws, size, address, *,
         # Keep every shot in order. Only distinct final words need ranking.
         _, first = np.unique(packed if stride == 1 else packed.view(f"V{stride}"), return_index=True)
         for i in first:
-            candidates.setdefault(int.from_bytes(packed[i], "big"), complex(amps[i]))
+            candidates.setdefault(int.from_bytes(packed[i], "big"), amps[i])
     return _finish_ranked(candidates, archive, n, top, size, address,
                           projected=projected, probable_half=probable_half)
 
@@ -792,7 +826,7 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
     for start in range(0, draws, batch):
         rows = min(batch, draws - start)
         bits = np.zeros((rows, n), np.uint8)
-        amps = np.ones(rows, complex)
+        product = Product(rows, n)
         uniforms = rng.random((rows, len(factors)))
         for j, (wires, group) in enumerate(factors):
             if not wires:
@@ -800,18 +834,19 @@ def _sample_ranked(factors, gates, n, shots, seed, top, draws, size, address, *,
             if reference:
                 _draw_digits(group, bits, wires, uniforms[:, j])
                 packed = np.packbits(bits[:, wires], axis=1)
-                amps *= [group[int.from_bytes(w, "big") >> (-len(wires) % 8)] for w in packed]
+                product.multiply([group[int.from_bytes(w, "big") >> (-len(wires) % 8)] for w in packed], group)
             else:
                 local, values = group.draw(rng, uniforms[:, j])
                 bits[:, wires] = local
-                amps *= values
+                product.multiply(values, group)
+        amps = product.result()
         if gates:
-            amps *= _apply_suffix(bits, gates, with_phase=True)
+            amps *= _apply_suffix(bits, gates, with_phase=True, extended=amps.dtype == object)
         packed = np.packbits(bits, axis=1)
         if shots:
             archive.extend(packed.tobytes())
         for row, amp in zip(packed, amps):
-            candidates.setdefault(int.from_bytes(row, "big"), complex(amp))
+            candidates.setdefault(int.from_bytes(row, "big"), amp)
     return _finish_ranked(candidates, archive, n, top, size, address, projected=projected)
 
 
@@ -823,7 +858,12 @@ def _finish_ranked(candidates, archive, n, top, size, address, *, projected, pro
         address = address()
     if not archive:
         return _ranked_record(n, words, amps, projected=projected, probable_half=probable_half)
-    payload = _ARCHIVE_LAYOUT.pack(size, n, len(amps)) + words + amps.tobytes()
+    return _archive_record(n, size, words, amps, archive, address, projected, probable_half)
+
+
+def _archive_record(n, size, words, amps, archive, address, projected, probable_half=False):
+    field, values = encode_coefficients(amps)
+    payload = _ARCHIVE_LAYOUT.pack(size, n, field) + words + values
     tag = _PROJECTED_RANKED_SHOTS if projected else _RANKED_SHOTS
     return _pack(_HALF_RANKED_SHOTS if probable_half else tag,
                  payload + archive + address.to_bytes(size, "big"))
@@ -842,9 +882,9 @@ def _readout(factors, gates, n, shots, seed, top, size, address,
         stride = (n + 7) // 8
         packed = b"".join(word.to_bytes(stride, "big") for word, _ in ranked)
         rows = np.unpackbits(np.frombuffer(packed, np.uint8).reshape(-1, stride), axis=1)[:, -n:]
-        amps = np.asarray([amp for _, amp in ranked], dtype=">c16")
+        amps = amplitudes([amp for _, amp in ranked])
         if gates:
-            amps *= _apply_suffix(rows, gates, with_phase=True)
+            amps *= _apply_suffix(rows, gates, with_phase=True, extended=amps.dtype == object)
         return _ranked_record(n, np.packbits(rows, axis=1, bitorder="big").tobytes(), amps, projected=projected)
 
     data = bytearray(8 + _LAYOUT.size)
@@ -877,18 +917,22 @@ def _readout(factors, gates, n, shots, seed, top, size, address,
     source = np.frombuffer("".join(words).encode("ascii"), np.uint8).reshape(-1, n) - 48
     phases = None
     if gates:
-        phases = _apply_suffix(source, gates, backward=True)
-    amps = np.ones(len(words), dtype=">c16")
+        phases = _apply_suffix(source, gates, backward=True, extended=n >= 2 * SCALE_BITS)
+    product = Product(len(words), n)
     for wires, readout in factors:
         if wires:
             indices = [int.from_bytes(row, "big") for row in
                        np.packbits(source[:, wires], axis=1, bitorder="big")]
             padding = -len(wires) % 8
-            amps *= np.asarray([readout[i >> padding] for i in indices])
+            product.multiply([readout[i >> padding] for i in indices], readout)
+    amps = product.result()
     if phases is not None:
-        amps *= phases
+        amps = amps * phases
     del factors, readout
-    data.extend(amps.tobytes())
+    if amps.dtype == object:
+        ranked = b"".join((int(w, 2) << (-n % 8)).to_bytes((n+7)//8, "big") for w in words)
+        return _archive_record(n, size, ranked, amps, data[8 + _LAYOUT.size:], address, projected)
+    data.extend(amps.astype(">c16").tobytes())
     return _seal(data, size, n, address, projected=projected)
 
 
@@ -905,7 +949,8 @@ def _ranked_record(n, packed_rows, amps, *, projected=False, probable_half=False
     count = len(amps)
     if not count or len(packed_rows) != count * ((n + 7) // 8):
         raise ValueError("Invalid number of ranked states")
-    data = _LAYOUT.pack(n, count) + packed_rows + np.asarray(amps, dtype=">c16").tobytes()
+    field, values = encode_coefficients(amps)
+    data = _LAYOUT.pack(n, field) + packed_rows + values
     tag = _PROJECTED_RANKED if projected else _RANKED
     return _pack(_HALF_RANKED if probable_half else tag, data)
 
@@ -915,11 +960,12 @@ def _archive_fields(register):
     data = _unpack(register, _tag(register))
     if len(data) < _ARCHIVE_LAYOUT.size:
         raise ValueError("Truncated Wid shot archive")
-    size, n, count = _ARCHIVE_LAYOUT.unpack_from(data)
+    size, n, field = _ARCHIVE_LAYOUT.unpack_from(data)
+    count, slot = coefficient_layout(field)
     stride = (n + 7) // 8
     start = _ARCHIVE_LAYOUT.size
     stop = start + count * stride
-    end = stop + count * 16
+    end = stop + count * slot
     if (not size or not n or not count or end + size >= len(data)
             or (len(data) - size - end) % stride):
         raise ValueError("Invalid Wid shot archive dimensions")
@@ -936,9 +982,10 @@ def _ranked_fields(register):
     data = _unpack(register, tag)
     if len(data) < _LAYOUT.size:
         raise ValueError("Truncated Wid ranking")
-    n, count = _LAYOUT.unpack_from(data)
+    n, field = _LAYOUT.unpack_from(data)
+    count, slot = coefficient_layout(field)
     stop = _LAYOUT.size + count * ((n + 7) // 8)
-    if not n or not count or stop + count * 16 != len(data):
+    if not n or not count or stop + count * slot != len(data):
         raise ValueError("Invalid Wid ranking dimensions")
     return n, count, data[_LAYOUT.size:stop], data[stop:]
 
@@ -954,9 +1001,9 @@ def _decode_ranking(n, count, rows, amplitudes, limit=None):
         raise ValueError("Top states must be positive")
     stride = (n + 7) // 8
     result = {}
-    for i, amp in enumerate(np.frombuffer(amplitudes, ">c16", count=k)):
+    for i, amp in enumerate(decode_coefficients(amplitudes, count, k)):
         word = int.from_bytes(rows[i*stride:(i+1)*stride], "big") >> (8*stride - n)
-        result[format(word, f"0{n}b")] = complex(amp)
+        result[format(word, f"0{n}b")] = amp
     if len(result) != k:
         raise ValueError("Duplicate Wid ranked states")
     return result
