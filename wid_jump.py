@@ -13,7 +13,7 @@ from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from functools import lru_cache
 from heapq import merge, nsmallest
-from itertools import combinations, islice
+from itertools import combinations, groupby, islice
 from math import comb, factorial, gcd, prod
 
 import numpy as np
@@ -277,6 +277,74 @@ def _cancelled_mirror(ops):
     return skip
 
 
+def _fold_pauli_echoes(ops):
+    """Expose inverse Clifford layers hidden by interleaved Pauli gates.
+
+    Within a Clifford block the operator after each gate is P C, where C
+    contains the non-Pauli gates and P = i**phase X**x Z**z. A new Clifford
+    G replaces P by G P G†. Only C can be simplified independently.
+    """
+    from .gates import simplify_gate_ops
+
+    paulis = {"X", "Y", "Z"}
+    entanglers = {"CX", "CZ", "SWAP"}
+    supported = paulis | entanglers | {"H", "S", "SDG", "I", "ID"}
+    for clifford, run in groupby(ops, lambda op: op[0] in supported and not op[2]):
+        if not clifford:
+            yield from run
+            continue
+        block = list(run)
+        if not any(g in paulis for g, _, _ in block):
+            yield from block
+            continue
+        pairs = sum(g in entanglers for g, _, _ in block)
+        if pairs < 2:
+            yield from block
+            continue
+        bare = [op for op in block if op[0] not in paulis and op[0] not in ("ID", "I")]
+        reduced = simplify_gate_ops(bare)
+        if sum(g in entanglers for g, _, _ in reduced) >= pairs:
+            yield from block
+            continue
+
+        x, z = Counter(), Counter()
+        phase = 0
+        for g, qs, _ in block:
+            a, b = qs[0], qs[-1]
+            if g in paulis:
+                # Y = i X Z. A newly applied Z crosses the pending X.
+                if g != "X":
+                    phase += 2*x[a] + (g == "Y")
+                    z[a] ^= 1
+                if g != "Z":
+                    x[a] ^= 1
+            elif g == "H":
+                phase += 2*x[a]*z[a]
+                x[a], z[a] = z[a], x[a]
+            elif g in ("S", "SDG"):
+                phase += x[a] if g == "S" else -x[a]
+                z[a] ^= x[a]
+            elif g == "CX":
+                x[b] ^= x[a]
+                z[a] ^= z[b]
+            elif g == "CZ":
+                phase += 2*x[a]*x[b]
+                z[a] ^= x[b]
+                z[b] ^= x[a]
+            elif g == "SWAP":
+                x[a], x[b] = x[b], x[a]
+                z[a], z[b] = z[b], z[a]
+
+        yield from reduced
+        # Execution order is right to left in P. Preserve the global phase
+        # with ordinary gates on one existing wire (e.g. Y Z X = i I).
+        yield from (("Z", (q,), ()) for q, bit in z.items() if bit)
+        yield from (("X", (q,), ()) for q, bit in x.items() if bit)
+        wire = block[0][1][0]
+        for g in ("", "XZY", "XZXZ", "XYZ")[phase % 4]:
+            yield g, (wire,), ()
+
+
 def _groups(circuit, progress_cb, gate_cb, *, ranked=False):
     """Connected wire groups after the reversible readout has been removed."""
     parent = {}
@@ -301,6 +369,10 @@ def _groups(circuit, progress_cb, gate_cb, *, ranked=False):
             gate_cb(steps, circuit.primitive_count, name, qs, params)
         if progress_cb and (steps == circuit.primitive_count or steps % 256 == 0):
             progress_cb(steps, circuit.primitive_count)
+    # Fold before connectivity analysis so canceled pairs do not join
+    # otherwise independent wires into a single dense sampling problem.
+    if any(g in ("X", "Y", "Z") for g, _, _ in ops):
+        ops = list(_fold_pauli_echoes(ops))
     # Group only the residual interactions. Keep both preparation gates
     # for each Bell pair, so every connected component has its original input.
     skip = _cancelled_mirror(ops)
