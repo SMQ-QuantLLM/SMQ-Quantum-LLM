@@ -1,5 +1,12 @@
 Apache 2.0
 
+# Project change
+https://github.com/SMQ-QuantLLM/Wid-Step-Quantum-Simulator
+
+This is the 'complete' implementation of Wid, use this instead.
+
+I am not responsible for any misuse.
+
 # Note
 
 In the latest version there is a cursed option called "Wid Jump", Wid Jump allows you to obtain the top 16 Amplitudes before the Oracle even finishes calculating them.
